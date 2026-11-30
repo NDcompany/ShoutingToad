@@ -707,7 +707,8 @@ fn worker(sh: Arc<Shared>) {
                 });
         if !sh.stop.load(Ordering::Relaxed) {
             let is_local = page.error_class.is_some_and(|c| c.is_local());
-            if page.status == 429 && job.tries < 2 {
+            let is_bot_check = page.error_class == Some(crate::net::ErrorClass::BotCheck);
+            if page.status == 429 && !is_bot_check && job.tries < 2 {
                 let first_class = job
                     .first_error_class
                     .or(page.error_class)
@@ -740,7 +741,7 @@ fn worker(sh: Arc<Shared>) {
                 });
                 continue;
             }
-            if (page.status == 429 || is_local)
+            if ((page.status == 429 && !is_bot_check) || is_local)
                 && sh.cfg.retry_pass
                 && !sh.in_retry_pass.load(Ordering::Relaxed)
             {
@@ -1441,13 +1442,29 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
         }
     };
     fill_response(&mut page, &resp, &url);
-    page.error_class = if resp.status == 429 {
-        Some(crate::net::ErrorClass::RateLimited)
-    } else if resp.status >= 400 {
-        Some(crate::net::ErrorClass::Http)
+    // Only statuses a bot check answers with: a contact form with reCAPTCHA on a 404 page is
+    // still a broken page.
+    let bot_check = if matches!(resp.status, 403 | 429 | 503)
+        || header(&resp.headers, "cf-mitigated").is_some()
+        || header(&resp.headers, "x-vercel-mitigated").is_some()
+    {
+        let body_text = decode_body(&resp.body, &page.content_type);
+        crate::ai_search::challenge(resp.status, &resp.headers, &body_text, 0)
     } else {
         None
     };
+    if let Some(what) = bot_check {
+        page.error_class = Some(crate::net::ErrorClass::BotCheck);
+        page.status_text = format!("Blocked by a bot check: {what}");
+    } else {
+        page.error_class = if resp.status == 429 {
+            Some(crate::net::ErrorClass::RateLimited)
+        } else if resp.status >= 400 {
+            Some(crate::net::ErrorClass::Http)
+        } else {
+            None
+        };
+    }
 
     let next_depth = job.depth + 1;
     if let Some(loc) = &page.redirect_to {

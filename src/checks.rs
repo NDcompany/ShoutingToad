@@ -159,6 +159,7 @@ fn no_response(p: &Page) -> bool {
 fn broken(x: &Ctx, url: &str) -> bool {
     x.page(url).is_some_and(|t| {
         !t.blocked_by_robots
+            && t.error_class != Some(crate::net::ErrorClass::BotCheck)
             && ((t.status >= 400 && t.status != 429 && t.header("cf-mitigated").is_none())
                 || no_response(t))
     })
@@ -616,6 +617,10 @@ fn response_codes(v: &mut Vec<Check>) {
         "The server kept answering 429 Too Many Requests, even after waiting for its Retry-After and a retry pass at the end. These URLs were not checked; they are not broken.",
         "Crawl again later or more slowly (--delay, fewer --threads), or ask the site owner to allow the crawler.",
         |p, _| p.error_class == Some(crate::net::ErrorClass::RateLimited));
+    add!(v, "response.bot_check", CAT, Warning, Medium, "Blocked by a Bot Check",
+        "A bot protection service (for example a Cloudflare challenge or Shopify's \"Verifying your connection\" page) answered instead of the page. Visitors usually get through; crawlers do not. ShoutingToad never tries to get past it, so these URLs were not checked.",
+        "Ask the site owner to allow the ShoutingToad user agent, or for a Shopify store use the Shopify Admin API with the owner's consent.",
+        |p, _| p.error_class == Some(crate::net::ErrorClass::BotCheck));
 
     let errors: [(&str, &str, &str); 4] = [
         ("timeout", "Timeout", "The server did not respond within the timeout."),

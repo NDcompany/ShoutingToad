@@ -616,3 +616,168 @@ fn local_failure_is_retried_once() {
         "retry pass should wait 10s for local errors, took {elapsed:?}"
     );
 }
+
+#[test]
+fn cloudflare_challenge_is_a_bot_check() {
+    use shouting_toad::net::ErrorClass;
+
+    let srv = Server::start(|b, _, _| {
+        let mut s = site(
+            b,
+            &[("/", linking(b, "/", &["/cf"]))],
+            vec![(
+                "/cf",
+                Route::new(
+                    403,
+                    "text/html",
+                    "<html><body><p>Just a moment...</p></body></html>",
+                )
+                .header("cf-mitigated", "challenge"),
+            )],
+        );
+        s.insert("/robots.txt".into(), Route::new(404, "text/plain", ""));
+        s
+    });
+    let cfg = Config {
+        delay_ms: 0,
+        crawl_sitemaps: false,
+        ai_bots: false,
+        ..config()
+    };
+    let c = crawl(&[srv.url("/cf")], true, cfg.clone());
+    let p = get(&c, &srv, "/cf").expect("page should be present");
+    assert_eq!(p.error_class, Some(ErrorClass::BotCheck));
+    assert_eq!(p.status, 403);
+    assert!(
+        p.status_text.starts_with("Blocked by a bot check"),
+        "unexpected status_text: {}",
+        p.status_text
+    );
+    assert_eq!(srv.requests_to("/cf"), 1);
+    let audit = shouting_toad::audit::run(&c);
+    let bot_idx = shouting_toad::checks::find("response.bot_check").unwrap();
+    let cf_url = srv.url("/cf");
+    assert!(
+        audit.hits[bot_idx]
+            .iter()
+            .any(|&i| c.pages[i].url == cf_url),
+        "response.bot_check should hit /cf"
+    );
+
+    let crawl_c = crawl(&[srv.url("/")], false, cfg);
+    let crawl_audit = shouting_toad::audit::run(&crawl_c);
+    let broken_idx = shouting_toad::checks::find("links.internal_broken").unwrap();
+    let home_url = srv.url("/");
+    assert!(
+        !crawl_audit.hits[broken_idx]
+            .iter()
+            .any(|&i| crawl_c.pages[i].url == home_url),
+        "links.internal_broken must not hit / linking to bot-checked /cf"
+    );
+}
+
+#[test]
+fn shopify_verifying_is_a_bot_check() {
+    use shouting_toad::net::ErrorClass;
+
+    let srv = Server::start(|_, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/shop".into(),
+            Route::new(
+                403,
+                "text/html",
+                "<html><body><h1>Verifying your connection...</h1></body></html>",
+            ),
+        );
+        s
+    });
+    let cfg = Config {
+        delay_ms: 0,
+        crawl_sitemaps: false,
+        ai_bots: false,
+        ..config()
+    };
+    let c = crawl(&[srv.url("/shop")], true, cfg);
+    let p = get(&c, &srv, "/shop").expect("page should be present");
+    assert_eq!(p.error_class, Some(ErrorClass::BotCheck));
+}
+
+#[test]
+fn cf_challenge_on_429_is_not_retried() {
+    use shouting_toad::net::ErrorClass;
+
+    let srv = Server::start(|_, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/cf429".into(),
+            Route::new(429, "text/html", "Too Many Requests")
+                .header("cf-mitigated", "challenge")
+                .header("Retry-After", "1"),
+        );
+        s
+    });
+    let cfg = Config {
+        delay_ms: 0,
+        crawl_sitemaps: false,
+        ai_bots: false,
+        ..config()
+    };
+    let c = crawl(&[srv.url("/cf429")], true, cfg);
+    let p = get(&c, &srv, "/cf429").expect("page should be present");
+    assert_eq!(p.error_class, Some(ErrorClass::BotCheck));
+    assert_eq!(srv.requests_to("/cf429"), 1);
+    assert_eq!(p.retries, 0);
+}
+
+#[test]
+fn ordinary_403_is_not_a_bot_check() {
+    use shouting_toad::net::ErrorClass;
+
+    let srv = Server::start(|_, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/plain403".into(),
+            Route::new(
+                403,
+                "text/html",
+                "<html><body><h1>Forbidden</h1></body></html>",
+            ),
+        );
+        s
+    });
+    let cfg = Config {
+        delay_ms: 0,
+        crawl_sitemaps: false,
+        ai_bots: false,
+        ..config()
+    };
+    let c = crawl(&[srv.url("/plain403")], true, cfg);
+    let p = get(&c, &srv, "/plain403").expect("page should be present");
+    assert_eq!(p.error_class, Some(ErrorClass::Http));
+}
+
+#[test]
+fn captcha_on_a_404_is_still_broken() {
+    use shouting_toad::net::ErrorClass;
+    let srv = Server::start(|_, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/gone".into(),
+            Route::new(
+                404,
+                "text/html",
+                r#"<html><body><form><div class="g-recaptcha"></div></form></body></html>"#,
+            ),
+        );
+        s
+    });
+    let cfg = Config {
+        crawl_sitemaps: false,
+        ai_bots: false,
+        ..config()
+    };
+    let c = crawl(&[srv.url("/gone")], true, cfg);
+    let p = get(&c, &srv, "/gone").expect("page");
+    assert_eq!(p.error_class, Some(ErrorClass::Http));
+}
