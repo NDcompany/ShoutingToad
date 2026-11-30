@@ -1524,6 +1524,25 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
             page.html = Some(Box::new(data));
             page.is_nofollow_page()
         };
+        if sh.list_mode && job.hops < MAX_REDIRECTS {
+            if let Some(target) = crate::audit::meta_refresh_parts(&page)
+                .and_then(|(d, _)| d.filter(|d| (0.0..=1.0).contains(d)))
+                .and_then(|_| crate::audit::meta_redirect(&page))
+            {
+                let mut next = Job::new(
+                    target.to_string(),
+                    job.depth,
+                    Source::Redirect,
+                    if job.origin.is_empty() {
+                        job.url.clone()
+                    } else {
+                        job.origin.clone()
+                    },
+                );
+                next.hops = job.hops + 1;
+                found.push(next);
+            }
+        }
         // JavaScript rendering: links that only exist after rendering are followed too.
         let js_links = match sh.renderer.get() {
             Some(pool) if !sh.stop.load(Ordering::Relaxed) => {

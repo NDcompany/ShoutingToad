@@ -85,13 +85,32 @@ pub fn ih(p: &Page) -> bool {
     p.is_internal && p.status == 200 && p.html.is_some()
 }
 
+/// Delay (in seconds) and target URL of a `<meta http-equiv="refresh" content="N; url=...">`.
+pub fn meta_refresh_parts(p: &Page) -> Option<(Option<f32>, Option<url::Url>)> {
+    let r = p.html.as_deref()?.meta_refresh.as_deref()?;
+    let delay = r
+        .split([';', ','])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|d| d.is_finite() && *d >= 0.0);
+    let url = r.to_ascii_lowercase().find("url=").and_then(|at| {
+        let target = r[at + 4..].trim().trim_matches(['\'', '"']);
+        if target.is_empty() {
+            return None;
+        }
+        url::Url::parse(&p.url).ok()?.join(target).ok()
+    });
+    Some((delay, url))
+}
+
 /// Target of a `<meta http-equiv="refresh" content="N; url=...">` that leads to another URL.
 pub fn meta_redirect(p: &Page) -> Option<url::Url> {
-    let r = p.html.as_deref()?.meta_refresh.as_deref()?;
-    let at = r.to_ascii_lowercase().find("url=")?;
-    let target = r[at + 4..].trim().trim_matches(['\'', '"']);
+    let (_, to) = meta_refresh_parts(p)?;
+    let to = to?;
     let base = url::Url::parse(&p.url).ok()?;
-    let to = base.join(target).ok()?;
     let key = |u: &url::Url| {
         format!(
             "{}{}?{}",
@@ -623,5 +642,39 @@ mod tests {
         for reload in ["30", "5; URL='/docs/'"] {
             assert!(meta_redirect(&page(reload)).is_none() && hd(&page(reload)).is_some());
         }
+    }
+
+    #[test]
+    fn meta_refresh_parts_parses_delay_and_url() {
+        let page = |refresh: &str| Page {
+            url: "https://e.com/docs".into(),
+            status: 200,
+            is_internal: true,
+            html: Some(Box::new(HtmlData {
+                meta_refresh: Some(refresh.into()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        assert_eq!(
+            meta_refresh_parts(&page("0; url=/new")),
+            Some((
+                Some(0.0),
+                Some(url::Url::parse("https://e.com/new").unwrap())
+            ))
+        );
+        assert_eq!(
+            meta_refresh_parts(&page("1;URL='https://x.test/a'")),
+            Some((
+                Some(1.0),
+                Some(url::Url::parse("https://x.test/a").unwrap())
+            ))
+        );
+        assert_eq!(meta_refresh_parts(&page("5")), Some((Some(5.0), None)));
+        assert_eq!(
+            meta_refresh_parts(&page("0.5; url=/b")),
+            Some((Some(0.5), Some(url::Url::parse("https://e.com/b").unwrap())))
+        );
+        assert_eq!(meta_refresh_parts(&page("garbage")), Some((None, None)));
     }
 }

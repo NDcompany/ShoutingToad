@@ -156,7 +156,13 @@ pub fn internal_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -> io::
         ]
         .iter()
         .chain(&crate::cwv::CSV_HEADERS)
-        .chain(&["Error Class", "Final URL", "Final Status"])
+        .chain(&[
+            "Error Class",
+            "Final URL",
+            "Final Status",
+            "Meta Refresh URL",
+            "Meta Refresh Delay",
+        ])
         .copied()
         .collect::<Vec<_>>(),
     )?;
@@ -170,6 +176,9 @@ pub fn internal_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -> io::
         ];
         let v = crate::cwv::csv_cells(p);
         let (final_url, final_status) = final_dest(&ctx, p);
+        let (mr_delay, mr_url) = crate::audit::meta_refresh_parts(p).unwrap_or((None, None));
+        let mr_url = mr_url.map(|u| u.to_string()).unwrap_or_default();
+        let mr_delay = mr_delay.map(|d| d.to_string()).unwrap_or_default();
         out.row(&[
             &p.url,
             &p.kind(),
@@ -220,6 +229,8 @@ pub fn internal_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -> io::
             &p.error_class.map(|c| c.label()).unwrap_or(""),
             &final_url,
             &final_status,
+            &mr_url,
+            &mr_delay,
         ])?;
     }
     out.finish()

@@ -555,12 +555,19 @@ fn redirect_map_validation_finds_wrong_redirects() {
     ]);
     assert_eq!(code, 2, "{stdout}\n{stderr}");
     let csv = read(&out.join("redirect_validation.csv"));
+    let result_col = csv
+        .lines()
+        .next()
+        .unwrap()
+        .split(',')
+        .position(|h| h == "Result")
+        .unwrap();
     let result = |path: &str| -> String {
         csv.lines()
             .find(|l| l.starts_with(&format!("{c}{path},")))
             .unwrap_or_else(|| panic!("{path} missing:\n{csv}"))
-            .rsplit(',')
-            .next()
+            .split(',')
+            .nth(result_col)
             .unwrap()
             .to_string()
     };

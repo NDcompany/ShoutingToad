@@ -936,3 +936,119 @@ fn crawl_mode_skips_off_site_redirect_when_no_external() {
     );
     assert!(!c.pages.iter().any(|p| p.url == b_new));
 }
+
+#[test]
+fn meta_refresh_list_mode_csv_and_validate() {
+    let srv = Server::start(|_, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/m".into(),
+            html(r#"<html><head><meta http-equiv="refresh" content="0; url=/target"><title>M</title></head><body>M</body></html>"#),
+        );
+        s.insert(
+            "/slow".into(),
+            html(r#"<html><head><meta http-equiv="refresh" content="5; url=/target"><title>Slow</title></head><body>Slow</body></html>"#),
+        );
+        s.insert(
+            "/target".into(),
+            html("<html><head><title>Target</title></head><body>Target</body></html>"),
+        );
+        s.insert("/f".into(), redirect(301, "/target#section"));
+        s
+    });
+    let cfg = Config {
+        check_external: false,
+        crawl_sitemaps: false,
+        ai_bots: false,
+        ..config()
+    };
+
+    // 1. List mode over /m: /target is fetched, internal.csv has Meta Refresh URL & Delay.
+    let c_m = crawl(&[srv.url("/m")], true, cfg.clone());
+    assert!(
+        srv.requested("/target"),
+        "/target should be fetched via 0s meta refresh"
+    );
+    let audit_m = shouting_toad::audit::run(&c_m);
+    let csv = shouting_toad::report::internal_csv(&c_m, &audit_m);
+    let mut lines = csv.lines();
+    let header = lines.next().unwrap();
+    let mr_url_i = csv_col_index(header, "Meta Refresh URL");
+    let mr_delay_i = csv_col_index(header, "Meta Refresh Delay");
+    let row: Vec<&str> = lines
+        .map(|l| l.split(',').collect::<Vec<_>>())
+        .find(|cols| cols.first() == Some(&srv.url("/m").as_str()))
+        .expect("internal.csv row for /m");
+    assert_eq!(row[mr_url_i], srv.url("/target"));
+    assert_eq!(row[mr_delay_i], "0");
+
+    // 2. validate with /m -> /target: OK, hops == 1, meta_refresh_hops == 1.
+    let val_m = shouting_toad::migrate::validate(&[(srv.url("/m"), srv.url("/target"))], &c_m);
+    assert_eq!(val_m.len(), 1);
+    assert!(val_m[0].problems.is_empty(), "{:?}", val_m[0].problems);
+    assert_eq!(val_m[0].hops, 1);
+    assert_eq!(val_m[0].meta_refresh_hops, 1);
+    let vcsv = shouting_toad::migrate::validation_csv(&val_m);
+    let mut vlines = vcsv.lines();
+    let vheader = vlines.next().unwrap();
+    let mrh_i = csv_col_index(vheader, "Meta Refresh Hops");
+    let vrow: Vec<&str> = vlines.next().unwrap().split(',').collect();
+    assert_eq!(vrow[mrh_i], "1");
+
+    // 3. /slow with 5s meta refresh: not followed in list mode, validate reports "not redirected (200)".
+    let srv_slow = Server::start(|_, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/slow".into(),
+            html(r#"<html><head><meta http-equiv="refresh" content="5; url=/target"><title>Slow</title></head><body>Slow</body></html>"#),
+        );
+        s.insert(
+            "/target".into(),
+            html("<html><head><title>Target</title></head><body>Target</body></html>"),
+        );
+        s
+    });
+    let c_slow = crawl(&[srv_slow.url("/slow")], true, cfg.clone());
+    assert!(
+        !srv_slow.requested("/target"),
+        "5s meta refresh must not be followed in list mode"
+    );
+    let val_slow = shouting_toad::migrate::validate(
+        &[(srv_slow.url("/slow"), srv_slow.url("/target"))],
+        &c_slow,
+    );
+    assert!(
+        val_slow[0]
+            .problems
+            .iter()
+            .any(|p| p == "not redirected (200)"),
+        "{:?}",
+        val_slow[0].problems
+    );
+
+    // 4. Fragments in validate: /f 301 -> /target#section.
+    let c_f = crawl(&[srv.url("/f")], true, cfg);
+    let val_f = shouting_toad::migrate::validate(
+        &[
+            (srv.url("/f"), srv.url("/target#section")),
+            (srv.url("/f"), srv.url("/target#other")),
+            (srv.url("/f"), srv.url("/target")),
+        ],
+        &c_f,
+    );
+    assert!(val_f[0].problems.is_empty(), "{:?}", val_f[0].problems);
+    assert!(
+        val_f[0].final_url.ends_with("#section"),
+        "final_url was {}",
+        val_f[0].final_url
+    );
+    assert!(
+        val_f[1]
+            .problems
+            .iter()
+            .any(|p| p == "redirects to a different URL than mapped"),
+        "{:?}",
+        val_f[1].problems
+    );
+    assert!(val_f[2].problems.is_empty(), "{:?}", val_f[2].problems);
+}
