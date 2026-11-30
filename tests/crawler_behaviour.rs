@@ -781,3 +781,158 @@ fn captcha_on_a_404_is_still_broken() {
     let p = get(&c, &srv, "/gone").expect("page");
     assert_eq!(p.error_class, Some(ErrorClass::Http));
 }
+
+fn csv_col_index(header: &str, name: &str) -> usize {
+    header
+        .split(',')
+        .position(|h| h == name)
+        .unwrap_or_else(|| panic!("missing column {name} in {header}"))
+}
+
+#[test]
+fn list_mode_follows_redirects_off_site() {
+    let srv_b = Server::start(|_, ext, _| {
+        let mut s = Site::new();
+        s.insert("/new".into(), redirect(302, &format!("{ext}/final")));
+        s.insert("/final".into(), html("<html><body>Final</body></html>"));
+        s
+    });
+    let b_new = format!("{}/new", srv_b.ext);
+    let b_final = format!("{}/final", srv_b.ext);
+    let srv_a = Server::start(|_, _, _| {
+        let mut s = Site::new();
+        s.insert("/old".into(), redirect(301, &b_new));
+        s
+    });
+    let cfg = Config {
+        check_external: false,
+        crawl_sitemaps: false,
+        ai_bots: false,
+        ..config()
+    };
+    let c = crawl(&[srv_a.url("/old")], true, cfg);
+    assert!(c.pages.iter().any(|p| p.url == b_new));
+    assert!(c.pages.iter().any(|p| p.url == b_final));
+
+    let audit = shouting_toad::audit::run(&c);
+    let mut buf = Vec::new();
+    shouting_toad::report::internal_csv_to(&mut buf, &c, &audit).unwrap();
+    let csv = String::from_utf8(buf).unwrap();
+    let mut lines = csv.lines();
+    let header = lines.next().unwrap();
+    let addr_i = csv_col_index(header, "Address");
+    let final_url_i = csv_col_index(header, "Final URL");
+    let final_status_i = csv_col_index(header, "Final Status");
+
+    let old_url = srv_a.url("/old");
+    let row: Vec<&str> = lines
+        .map(|l| l.split(',').collect::<Vec<_>>())
+        .find(|cols| cols.get(addr_i) == Some(&old_url.as_str()))
+        .expect("row for A/old");
+    assert_eq!(row[final_url_i], b_final);
+    assert_eq!(row[final_status_i], "200");
+}
+
+#[test]
+fn redirect_to_dead_host_has_empty_final_status() {
+    let closed_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let dead_url = format!("http://127.0.0.1:{closed_port}/x");
+    let srv = Server::start(|_, _, _| {
+        let mut s = Site::new();
+        s.insert("/old".into(), redirect(301, &dead_url));
+        s
+    });
+    let cfg = Config {
+        crawl_sitemaps: false,
+        ai_bots: false,
+        retry_pass: false,
+        ..config()
+    };
+    let c = crawl(&[srv.url("/old")], true, cfg);
+    let audit = shouting_toad::audit::run(&c);
+    let old_url = srv.url("/old");
+
+    let mut buf = Vec::new();
+    shouting_toad::report::internal_csv_to(&mut buf, &c, &audit).unwrap();
+    let internal = String::from_utf8(buf).unwrap();
+    let mut lines = internal.lines();
+    let header = lines.next().unwrap();
+    let addr_i = csv_col_index(header, "Address");
+    let final_url_i = csv_col_index(header, "Final URL");
+    let final_status_i = csv_col_index(header, "Final Status");
+    let row: Vec<&str> = lines
+        .map(|l| l.split(',').collect::<Vec<_>>())
+        .find(|cols| cols.get(addr_i) == Some(&old_url.as_str()))
+        .expect("internal.csv row for /old");
+    assert_eq!(row[final_url_i], dead_url);
+    assert_eq!(row[final_status_i], "");
+
+    let redirects = shouting_toad::report::redirects_csv(&c);
+    let mut rlines = redirects.lines();
+    let rheader = rlines.next().unwrap();
+    let r_addr_i = csv_col_index(rheader, "Address");
+    let r_final_status_i = csv_col_index(rheader, "Final Status");
+    let rrow: Vec<&str> = rlines
+        .map(|l| l.split(',').collect::<Vec<_>>())
+        .find(|cols| cols.get(r_addr_i) == Some(&old_url.as_str()))
+        .expect("redirects.csv row for /old");
+    assert_eq!(rrow[r_final_status_i], "");
+}
+
+#[test]
+fn redirect_hops_are_capped() {
+    let srv = Server::start(|base, ext, _| {
+        let mut s = Site::new();
+        for i in 0..12 {
+            let next_host = if i % 2 == 0 { ext } else { base };
+            s.insert(
+                format!("/r{i}"),
+                redirect(301, &format!("{next_host}/r{}", i + 1)),
+            );
+        }
+        s.insert("/r12".into(), html("<html><body>Done</body></html>"));
+        s
+    });
+    let cfg = Config {
+        check_external: false,
+        crawl_sitemaps: false,
+        ai_bots: false,
+        ..config()
+    };
+    let c = crawl(&[srv.url("/r0")], true, cfg);
+    assert!(srv.requested("/r10"), "10th hop should be fetched");
+    assert!(!srv.requested("/r11"), "11th hop must not be queued");
+    assert!(!srv.requested("/r12"), "12th hop must not be queued");
+    assert!(c.pages.iter().any(|p| p.url == srv.url("/r10")));
+    assert!(!c.pages.iter().any(|p| p.url.ends_with("/r11")));
+}
+
+#[test]
+fn crawl_mode_skips_off_site_redirect_when_no_external() {
+    let srv_b = Server::start(|_, _, _| {
+        let mut s = Site::new();
+        s.insert("/new".into(), html("<html><body>External</body></html>"));
+        s
+    });
+    let b_new = format!("{}/new", srv_b.ext);
+    let srv_a = Server::start(|_, _, _| {
+        let mut s = Site::new();
+        s.insert("/old".into(), redirect(301, &b_new));
+        s
+    });
+    let cfg = Config {
+        check_external: false,
+        crawl_sitemaps: false,
+        ai_bots: false,
+        ..config()
+    };
+    let c = crawl(&[srv_a.url("/old")], false, cfg);
+    assert!(
+        !srv_b.requested("/new"),
+        "crawl mode with check_external=false must not fetch off-site redirect"
+    );
+    assert!(!c.pages.iter().any(|p| p.url == b_new));
+}

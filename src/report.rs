@@ -81,11 +81,41 @@ fn to_string(f: impl FnOnce(&mut Vec<u8>) -> io::Result<()>) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
+fn last_redirect_target<'a>(ctx: &crate::audit::Ctx<'a>, start: &'a crate::model::Page) -> &'a str {
+    let mut cur = start;
+    while let Some(next) = cur.redirect_to.as_deref() {
+        match ctx.page(next) {
+            Some(n) if n.is_redirect() => cur = n,
+            _ => return next,
+        }
+    }
+    &cur.url
+}
+
+fn final_dest<'a>(ctx: &crate::audit::Ctx<'a>, p: &'a crate::model::Page) -> (&'a str, String) {
+    let status_or_empty = |page: &crate::model::Page| {
+        if page.status == 0 || page.blocked_by_robots {
+            String::new()
+        } else {
+            page.status.to_string()
+        }
+    };
+    if !p.is_redirect() {
+        return (&p.url, status_or_empty(p));
+    }
+    match ctx.follow(&p.url) {
+        (_, _, true) => ("", String::new()),
+        (Some(f), _, false) => (&f.url, status_or_empty(f)),
+        (None, _, false) => (last_redirect_target(ctx, p), String::new()),
+    }
+}
+
 pub fn internal_csv(crawl: &Crawl, audit: &Audit) -> String {
     to_string(|w| internal_csv_to(w, crawl, audit).map(drop))
 }
 
 pub fn internal_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -> io::Result<W> {
+    let ctx = crate::audit::Ctx::urls_only(crawl);
     let mut out = Csv::new(
         w,
         &[
@@ -126,7 +156,7 @@ pub fn internal_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -> io::
         ]
         .iter()
         .chain(&crate::cwv::CSV_HEADERS)
-        .chain(&["Error Class"])
+        .chain(&["Error Class", "Final URL", "Final Status"])
         .copied()
         .collect::<Vec<_>>(),
     )?;
@@ -139,6 +169,7 @@ pub fn internal_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -> io::
             r.map(|r| r.js_errors.len().to_string()).unwrap_or_default(),
         ];
         let v = crate::cwv::csv_cells(p);
+        let (final_url, final_status) = final_dest(&ctx, p);
         out.row(&[
             &p.url,
             &p.kind(),
@@ -187,6 +218,8 @@ pub fn internal_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -> io::
             &v[8],
             &v[9],
             &p.error_class.map(|c| c.label()).unwrap_or(""),
+            &final_url,
+            &final_status,
         ])?;
     }
     out.finish()
@@ -441,13 +474,17 @@ pub fn redirects_csv_to<W: io::Write>(w: W, crawl: &Crawl) -> io::Result<W> {
     )?;
     for p in crawl.pages.iter().filter(|p| p.is_redirect()) {
         let (fin, hops, looped) = ctx.follow(&p.url);
+        let final_status = match fin {
+            Some(f) if !looped && f.status != 0 && !f.blocked_by_robots => f.status.to_string(),
+            _ => String::new(),
+        };
         out.row(&[
             &p.url,
             &p.status,
             &p.redirect_to.as_deref().unwrap_or(""),
             &hops,
             &fin.map(|f| f.url.as_str()).unwrap_or(""),
-            &fin.map(|f| f.status.to_string()).unwrap_or_default(),
+            &final_status,
             &looped,
         ])?;
     }

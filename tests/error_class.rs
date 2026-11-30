@@ -94,10 +94,13 @@ fn error_classes_and_internal_csv_column() {
     let csv = String::from_utf8(buf).unwrap();
     let mut lines = csv.lines();
     let header = lines.next().unwrap();
-    assert_eq!(header.split(',').next_back(), Some("Error Class"));
+    let err_col = header
+        .split(',')
+        .position(|h| h == "Error Class")
+        .expect("Error Class column in internal.csv");
 
     let refused_row = lines
         .find(|l| l.starts_with(&format!("{url_refused},")))
         .expect("refused row in internal.csv");
-    assert_eq!(refused_row.split(',').next_back(), Some("connect_refused"));
+    assert_eq!(refused_row.split(',').nth(err_col), Some("connect_refused"));
 }

@@ -24,6 +24,7 @@ pub const DEFAULT_UA: &str = concat!(
 const HTML_LIMIT: usize = 15 * 1024 * 1024;
 const RESOURCE_LIMIT: usize = 25 * 1024 * 1024;
 const MAX_SITEMAPS: usize = 200;
+const MAX_REDIRECTS: u8 = 10;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -155,6 +156,7 @@ struct Job {
     source: Source,
     /// First URL of the redirect chain that led here; empty when this job starts one.
     origin: String,
+    hops: u8,
     tries: u8,
     retries: u8,
     first_error_class: Option<crate::net::ErrorClass>,
@@ -167,6 +169,7 @@ impl Job {
             depth,
             source,
             origin,
+            hops: 0,
             tries: 0,
             retries: 0,
             first_error_class: None,
@@ -1468,9 +1471,13 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
 
     let next_depth = job.depth + 1;
     if let Some(loc) = &page.redirect_to {
-        let target_internal = is_internal(sh, loc);
-        if target_internal || sh.cfg.check_external {
-            found.push(Job::new(
+        let queue_redirect = if sh.list_mode {
+            job.hops < MAX_REDIRECTS
+        } else {
+            is_internal(sh, loc) || sh.cfg.check_external
+        };
+        if queue_redirect {
+            let mut next = Job::new(
                 loc.clone(),
                 job.depth,
                 Source::Redirect,
@@ -1479,7 +1486,9 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
                 } else {
                     job.origin.clone()
                 },
-            ));
+            );
+            next.hops = job.hops + 1;
+            found.push(next);
         }
     }
 

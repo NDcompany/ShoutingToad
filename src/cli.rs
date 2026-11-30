@@ -88,6 +88,7 @@ OUTPUT FILES:
     crawl, list: report.html, issues.csv, issue_urls.csv, internal.csv, inlinks.csv,
         outlinks.csv, images.csv, redirects.csv, ai_bots.csv, retry_pass.csv,
         accessibility.html, accessibility.csv, crawl.shoutingtoad (open in the app)
+    internal.csv ends with Error Class, Final URL and Final Status (empty when the final URL was never fetched or gave no response)
     compare, --baseline: comparison.html, comparison.csv (per check),
         comparison_issue_urls.csv (new and fixed URLs), url_changes.csv
     migrate: redirect_map.csv (old,new,confidence,reason), redirects.htaccess,
