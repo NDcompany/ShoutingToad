@@ -28,6 +28,9 @@ USAGE:
                                           Check that every old URL in MAP (old,new)
                                           301-redirects straight to its new URL;
                                           crawls the old URLs unless --crawl is given
+    shouting-toad reextract <DIR> --extract <REGEX> [--search <REGEX>] --out <FILE.csv>
+                                          Re-run --extract and --search over the pages a
+                                          crawl kept with --save-html, offline
     shouting-toad checks                  Print every check as CSV
     shouting-toad rules validate <PATH>…  Check rule pack files (or folders of them)
     shouting-toad rules list <PATH>…      List the rules in rule packs
@@ -46,6 +49,9 @@ OPTIONS:
     --search <REGEX>        Count matches of REGEX in each page's HTML source
     --extract <REGEX>       Save each match of REGEX (its first group, if any) from
                             each page's HTML source, up to 50 a page
+    --save-html <DIR>       Keep each fetched HTML page (raw, gzip) in DIR, one file per
+                            page, listed in DIR/index.csv; reuse with `reextract`
+    --save-html-max-kb <N>  Do not keep pages larger than N KB (default 5120)
     --subdomains            Treat subdomains as internal
     --ignore-robots         Do not obey robots.txt
     --no-external           Do not check external links
@@ -84,6 +90,10 @@ OUTPUT FILES:
     migrate: redirect_map.csv (old,new,confidence,reason), redirects.htaccess,
         redirects.nginx.conf, _redirects (Netlify), cloudflare_bulk_redirects.csv
     validate-redirects: redirect_validation.csv
+    --save-html: DIR/index.csv (url,final_url,status,content_type,fetched_at,bytes,
+        sha256,file) and DIR/ab/<sha256 of final_url>.html.gz
+    reextract: one row per page (url,final_url,status,fetched_at,search_hits,
+        extract_count,extract)
 
 EXIT CODES:
     0 success, 1 error, 2 --fail-on / --fail-on-new threshold reached, or
@@ -107,11 +117,14 @@ pub fn run(args: Vec<String>) -> i32 {
             0
         }
         Some("rules") => rules_cmd(&rest[1..]),
-        Some(cmd @ ("crawl" | "list" | "compare" | "migrate" | "validate-redirects")) => {
+        Some(
+            cmd @ ("crawl" | "list" | "compare" | "migrate" | "validate-redirects" | "reextract"),
+        ) => {
             let result = match cmd {
                 "compare" => compare::cli(&rest),
                 "migrate" => crate::migrate::cli(&rest),
                 "validate-redirects" => crate::migrate::validate_cli(&rest),
+                "reextract" => crate::htmlstore::reextract_cli(&rest),
                 _ => crawl_cmd(&rest),
             };
             result.unwrap_or_else(|e| {
@@ -162,6 +175,10 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
             "--exclude" => cfg.exclude = val("--exclude")?,
             "--search" => cfg.custom_search = val("--search")?,
             "--extract" => cfg.custom_extract = val("--extract")?,
+            "--save-html" => cfg.save_html = val("--save-html")?,
+            "--save-html-max-kb" => {
+                cfg.save_html_max_kb = num(val("--save-html-max-kb")?, "--save-html-max-kb")?
+            }
             "--subdomains" => cfg.crawl_subdomains = true,
             "--ignore-robots" => cfg.respect_robots = false,
             "--no-external" => cfg.check_external = false,

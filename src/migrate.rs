@@ -665,7 +665,7 @@ pub fn write_all(dir: &Path, maps: &[Mapping]) -> Result<(), String> {
 // ------------------------------------------------------------------ validation
 
 /// Parse CSV text (quoted fields, `""` escapes; one record per line).
-fn csv_records(text: &str) -> Vec<Vec<String>> {
+pub(crate) fn csv_records(text: &str) -> Vec<Vec<String>> {
     text.lines()
         .map(|line| {
             let (mut cells, mut cur, mut quoted) = (Vec::new(), String::new(), false);
@@ -986,6 +986,10 @@ fn takes_value(opt: &str) -> bool {
             | "--crux-key"
             | "--crux-max-urls"
             | "--rules"
+            | "--search"
+            | "--extract"
+            | "--save-html"
+            | "--save-html-max-kb"
     )
 }
 

@@ -43,6 +43,11 @@ pub struct Config {
     pub exclude: String,
     pub custom_search: String,
     pub custom_extract: String,
+    /// Folder to keep each fetched HTML page in, gzip-compressed (see [`crate::htmlstore`]); empty = off.
+    #[serde(skip)]
+    pub save_html: String,
+    /// Pages larger than this (KB, decompressed) are not kept.
+    pub save_html_max_kb: usize,
     /// After the crawl, test what AI crawlers can fetch (see [`crate::ai_search`]).
     pub ai_bots: bool,
     /// Render internal HTML pages with the installed Chrome/Edge (see [`crate::render`]).
@@ -72,6 +77,8 @@ impl Default for Config {
             exclude: String::new(),
             custom_search: String::new(),
             custom_extract: String::new(),
+            save_html: String::new(),
+            save_html_max_kb: 5 * 1024,
             ai_bots: true,
             render: false,
             browser_path: String::new(),
@@ -139,6 +146,8 @@ struct Job {
     url: String,
     depth: usize,
     source: Source,
+    /// First URL of the redirect chain that led here; empty when this job starts one.
+    origin: String,
 }
 
 struct Queue {
@@ -175,6 +184,7 @@ struct Shared {
     exclude: Option<Regex>,
     custom_search: Option<Regex>,
     custom_extract: Option<Regex>,
+    html_store: Option<crate::htmlstore::Store>,
     ai_sample: crate::ai_search::Sampler,
     /// Rule-pack tests evaluated at parse time, fixed for the whole crawl.
     rules: Option<Arc<crate::rules::Active>>,
@@ -225,6 +235,13 @@ pub fn start(seeds: Vec<String>, list_mode: bool, cfg: Config) -> Result<Handle,
         exclude: opt_regex(&cfg.exclude, "Exclude")?,
         custom_search: opt_regex(&cfg.custom_search, "Custom search")?,
         custom_extract: opt_regex(&cfg.custom_extract, "Custom extraction")?,
+        html_store: match cfg.save_html.trim() {
+            "" => None,
+            dir => Some(
+                crate::htmlstore::Store::open(dir, cfg.save_html_max_kb)
+                    .map_err(|e| format!("Could not open --save-html folder {dir}: {e}"))?,
+            ),
+        },
         rules: crate::rules::active(),
         delay: Duration::from_millis(cfg.delay_ms),
         cfg,
@@ -323,6 +340,7 @@ fn run(sh: Arc<Shared>, seeds: Vec<Url>) {
                     url: u.to_string(),
                     depth: 0,
                     source: Source::Seed,
+                    origin: String::new(),
                 });
             }
         }
@@ -341,6 +359,7 @@ fn run(sh: Arc<Shared>, seeds: Vec<Url>) {
                     url: u.clone(),
                     depth: 1,
                     source: Source::Sitemap,
+                    origin: String::new(),
                 });
             }
         }
@@ -1210,6 +1229,11 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
                 url: loc.clone(),
                 depth: job.depth,
                 source: Source::Redirect,
+                origin: if job.origin.is_empty() {
+                    job.url.clone()
+                } else {
+                    job.origin.clone()
+                },
             });
         }
     }
@@ -1220,16 +1244,22 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
         return (page, found);
     }
 
+    if let Some(store) = &sh.html_store {
+        let first = if job.origin.is_empty() {
+            &job.url
+        } else {
+            &job.origin
+        };
+        if let Err(e) = store.save(first, &job.url, resp.status, &page.content_type, &resp.body) {
+            eprintln!("--save-html: could not save {}: {e}", job.url);
+        }
+    }
     let text = decode_body(&resp.body, &page.content_type);
     if let Some(re) = &sh.custom_search {
         page.custom_search_hits = re.find_iter(&text).count();
     }
     if let Some(re) = &sh.custom_extract {
-        page.custom_extract = re
-            .captures_iter(&text)
-            .filter_map(|c| c.get(1).or(c.get(0)).map(|m| m.as_str().trim().to_string()))
-            .take(50)
-            .collect();
+        page.custom_extract = crate::htmlstore::extract(re, &text);
     }
     let probes = sh.rules.as_ref().map_or(&[][..], |a| &a.probes[..]);
     let data = parse_html_probed(&text, &url, probes);
@@ -1264,6 +1294,7 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
                         url: l.url.clone(),
                         depth: next_depth,
                         source: Source::Link,
+                        origin: String::new(),
                     });
                 }
             } else if sh.cfg.check_external {
@@ -1271,6 +1302,7 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
                     url: l.url.clone(),
                     depth: next_depth,
                     source: Source::Link,
+                    origin: String::new(),
                 });
             }
         }
@@ -1287,6 +1319,7 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
                         url: u.clone(),
                         depth: next_depth,
                         source: src,
+                        origin: String::new(),
                     });
                 }
             }
@@ -1310,6 +1343,7 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
                         url: u.clone(),
                         depth: next_depth,
                         source: src,
+                        origin: String::new(),
                     });
                 }
             }

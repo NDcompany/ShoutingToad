@@ -82,12 +82,15 @@ shouting-toad checks            # every check as CSV
 shouting-toad compare before.shoutingtoad after.shoutingtoad --out comparison
 shouting-toad migrate old-site.shoutingtoad new-site.shoutingtoad --out migration
 shouting-toad validate-redirects migration/redirect_map.csv --out redirect-check
+shouting-toad reextract saved-html --extract "<h1>(.*?)</h1>" --out h1.csv
 shouting-toad --help
 ```
 
 Each run writes `report.html`, `issues.csv`, `issue_urls.csv`, `internal.csv`, `inlinks.csv`, `outlinks.csv`, `images.csv`, `redirects.csv`, `ai_bots.csv`, `accessibility.html`, `accessibility.csv` and `crawl.shoutingtoad` (which opens in the app).
 
 Add `--render` to render pages with your installed Chrome or Edge (`--chrome <path>` to pick one, `--render-tabs <n>` for parallel tabs), and `--crux-key <key>` (or the `CRUX_API_KEY` environment variable) for Core Web Vitals field data.
+
+`--search <regex>` counts matches in each page's HTML and `--extract <regex>` keeps them (up to 50 a page) in `internal.csv`. `--save-html <dir>` keeps every fetched HTML page, gzip-compressed, with an `index.csv` (`--save-html-max-kb` caps the page size, default 5120); `shouting-toad reextract <dir> --extract <regex> [--search <regex>] --out results.csv` then re-runs extraction over the kept pages offline, without crawling again.
 
 Use `--fail-on high|medium|low` to exit with code 2 when the site has Issues at that priority or above, or `--fail-on-check <id>` to fail on specific checks. This makes ShoutingToad an SEO quality gate for deployments. **Reports → CI workflow** in the app generates a ready-made GitHub Actions workflow; the core of it is:
 

@@ -9,6 +9,7 @@ pub mod compare;
 pub mod crawler;
 pub mod cwv;
 pub mod entry;
+pub mod htmlstore;
 pub mod migrate;
 pub mod model;
 pub mod parse;
