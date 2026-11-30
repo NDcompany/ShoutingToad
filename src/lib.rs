@@ -12,6 +12,7 @@ pub mod entry;
 pub mod htmlstore;
 pub mod migrate;
 pub mod model;
+pub mod net;
 pub mod parse;
 pub mod render;
 pub mod report;

@@ -126,6 +126,7 @@ pub fn internal_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -> io::
         ]
         .iter()
         .chain(&crate::cwv::CSV_HEADERS)
+        .chain(&["Error Class"])
         .copied()
         .collect::<Vec<_>>(),
     )?;
@@ -185,6 +186,7 @@ pub fn internal_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -> io::
             &v[7],
             &v[8],
             &v[9],
+            &p.error_class.map(|c| c.label()).unwrap_or(""),
         ])?;
     }
     out.finish()

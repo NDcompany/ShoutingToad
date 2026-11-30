@@ -402,14 +402,16 @@ fn ai_phase(sh: &Arc<Shared>, mut site: SiteInfo, start: &Url) {
         thread::spawn(move || {
             let robots = robots_for(&sh, &home);
             let fetch = |url: &str, ua: Option<&str>| {
-                fetch_once(&sh, url, false, HTML_LIMIT, ACCEPT_HTML, ua).map(|r| {
-                    let ct = header(&r.headers, "content-type").unwrap_or_default();
-                    crate::ai_search::Fetched {
-                        status: r.status,
-                        body: decode_body(&r.body, &ct),
-                        headers: r.headers,
-                    }
-                })
+                fetch_once(&sh, url, false, HTML_LIMIT, ACCEPT_HTML, ua)
+                    .map(|r| {
+                        let ct = header(&r.headers, "content-type").unwrap_or_default();
+                        crate::ai_search::Fetched {
+                            status: r.status,
+                            body: decode_body(&r.body, &ct),
+                            headers: r.headers,
+                        }
+                    })
+                    .map_err(|e| e.msg)
             };
             crate::ai_search::test_bots(
                 &urls,
@@ -647,7 +649,12 @@ const ACCEPT_HTML: &str = "text/html,application/xhtml+xml,application/xml;q=0.9
 /// WebP/AVIF from it, so sizes and formats match what visitors receive.
 const ACCEPT_IMAGE: &str = "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8";
 
-fn fetch(sh: &Shared, url: &str, head: bool, limit: usize) -> Result<Response, String> {
+fn fetch(
+    sh: &Shared,
+    url: &str,
+    head: bool,
+    limit: usize,
+) -> Result<Response, crate::net::FetchError> {
     fetch_as(sh, url, head, limit, ACCEPT_HTML)
 }
 
@@ -657,7 +664,7 @@ fn fetch_as(
     head: bool,
     limit: usize,
     accept: &str,
-) -> Result<Response, String> {
+) -> Result<Response, crate::net::FetchError> {
     // 429 means this crawl is being rate limited: back off (honouring Retry-After) and retry.
     for _ in 0..2 {
         let r = fetch_once(sh, url, head, limit, accept, None)?;
@@ -688,7 +695,7 @@ fn fetch_once(
     limit: usize,
     accept: &str,
     user_agent: Option<&str>,
-) -> Result<Response, String> {
+) -> Result<Response, crate::net::FetchError> {
     throttle(sh);
     let t0 = Instant::now();
     let req = if head {
@@ -704,7 +711,10 @@ fn fetch_once(
         .header("Accept", accept)
         .header("Accept-Encoding", "gzip, deflate, br")
         .send()
-        .map_err(describe_error)?;
+        .map_err(|e| crate::net::FetchError {
+            class: crate::net::classify(&e),
+            msg: describe_error(e),
+        })?;
     let status = resp.status();
     let headers: Vec<(String, String)> = resp
         .headers()
@@ -733,13 +743,19 @@ fn fetch_once(
         let mut buf = [0u8; 16 * 1024];
         loop {
             if sh.stop.load(Ordering::Relaxed) {
-                return Err("Stopped".into());
+                return Err(crate::net::FetchError {
+                    msg: "Stopped".into(),
+                    class: crate::net::ErrorClass::Other,
+                });
             }
             if Instant::now() > deadline {
-                return Err(format!(
-                    "Timeout: the body took longer than {}s to download",
-                    sh.cfg.timeout_secs.max(1)
-                ));
+                return Err(crate::net::FetchError {
+                    msg: format!(
+                        "Timeout: the body took longer than {}s to download",
+                        sh.cfg.timeout_secs.max(1)
+                    ),
+                    class: crate::net::ErrorClass::Timeout,
+                });
             }
             match body.read(&mut buf) {
                 Ok(0) | Err(_) => break,
@@ -1214,12 +1230,20 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
     let resp = match result {
         Ok(r) => r,
         Err(e) => {
-            page.error = Some(e.clone());
-            page.status_text = e;
+            page.error = Some(e.msg.clone());
+            page.error_class = Some(e.class);
+            page.status_text = e.msg;
             return (page, found);
         }
     };
     fill_response(&mut page, &resp, &url);
+    page.error_class = if resp.status == 429 {
+        Some(crate::net::ErrorClass::RateLimited)
+    } else if resp.status >= 400 {
+        Some(crate::net::ErrorClass::Http)
+    } else {
+        None
+    };
 
     let next_depth = job.depth + 1;
     if let Some(loc) = &page.redirect_to {

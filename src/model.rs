@@ -188,6 +188,8 @@ pub struct Page {
     pub status: u16,
     pub status_text: String,
     pub error: Option<String>,
+    #[serde(default)]
+    pub error_class: Option<crate::net::ErrorClass>,
     pub blocked_by_robots: bool,
     pub content_type: String,
     pub headers: Vec<(String, String)>,
