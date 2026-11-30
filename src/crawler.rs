@@ -1,11 +1,12 @@
 //! Multi-threaded spider. Fetches URLs, parses HTML and streams [`Page`]s out.
 
+use crate::hosts::{host_key, HostTable};
 use crate::model::{Page, RobotsInfo, SiteInfo, SitemapInfo, Source};
 use crate::parse::{decode_body, parse_html_probed};
 use crate::robots::Robots;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -150,8 +151,40 @@ struct Job {
     origin: String,
 }
 
+struct Delayed {
+    at: Instant,
+    seq: u64,
+    job: Job,
+}
+
+impl PartialEq for Delayed {
+    fn eq(&self, other: &Self) -> bool {
+        self.at == other.at && self.seq == other.seq
+    }
+}
+
+impl Eq for Delayed {}
+
+impl PartialOrd for Delayed {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Delayed {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // BinaryHeap is a max-heap; reverse `at` (and `seq`) so the earliest `at` pops first.
+        other
+            .at
+            .cmp(&self.at)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
 struct Queue {
     jobs: VecDeque<Job>,
+    delayed: BinaryHeap<Delayed>,
+    seq: u64,
     seen: HashSet<String>,
     /// robots.txt and sitemap files in `seen`; they do not count against max_urls.
     meta: usize,
@@ -172,7 +205,7 @@ struct Shared {
     cv: Condvar,
     stop: Arc<AtomicBool>,
     pause: Arc<AtomicBool>,
-    next_slot: Mutex<Instant>,
+    hosts: HostTable,
     delay: Duration,
     ids: AtomicUsize,
     crawled: AtomicUsize,
@@ -249,6 +282,8 @@ pub fn start(seeds: Vec<String>, list_mode: bool, cfg: Config) -> Result<Handle,
         client,
         queue: Mutex::new(Queue {
             jobs: VecDeque::new(),
+            delayed: BinaryHeap::new(),
+            seq: 0,
             seen: HashSet::new(),
             meta: 0,
             active: 0,
@@ -256,7 +291,7 @@ pub fn start(seeds: Vec<String>, list_mode: bool, cfg: Config) -> Result<Handle,
         cv: Condvar::new(),
         stop: stop.clone(),
         pause: pause.clone(),
-        next_slot: Mutex::new(Instant::now()),
+        hosts: HostTable::default(),
         ids: AtomicUsize::new(1),
         crawled: AtomicUsize::new(0),
         robots: Mutex::new(HashMap::new()),
@@ -532,14 +567,36 @@ fn worker(sh: Arc<Shared>) {
                 if sh.stop.load(Ordering::Relaxed) {
                     break None;
                 }
+                if !q.delayed.is_empty() {
+                    let now = Instant::now();
+                    while q.delayed.peek().is_some_and(|d| d.at <= now) {
+                        let d = q.delayed.pop().unwrap();
+                        q.jobs.push_front(d.job);
+                    }
+                }
                 if let Some(j) = q.jobs.pop_front() {
+                    if let Some(t) = sh.hosts.ready_at(&host_key(&j.url)) {
+                        let seq = q.seq;
+                        q.seq += 1;
+                        q.delayed.push(Delayed { at: t, seq, job: j });
+                        continue;
+                    }
                     q.active += 1;
                     break Some(j);
                 }
-                if q.active == 0 {
+                if q.delayed.is_empty() && q.active == 0 {
                     break None;
                 }
-                q = sh.cv.wait_timeout(q, Duration::from_millis(200)).unwrap().0;
+                let wait = q
+                    .delayed
+                    .peek()
+                    .map(|d| d.at.saturating_duration_since(Instant::now()))
+                    .unwrap_or(Duration::from_millis(200))
+                    .min(Duration::from_millis(200));
+                if wait.is_zero() {
+                    continue;
+                }
+                q = sh.cv.wait_timeout(q, wait).unwrap().0;
             }
         };
         let Some(job) = job else {
@@ -578,7 +635,7 @@ fn worker(sh: Arc<Shared>) {
                 }
             }
             q.active -= 1;
-            (q.jobs.len(), q.active)
+            (q.jobs.len() + q.delayed.len(), q.active)
         };
         sh.cv.notify_all();
         let _ = sh.tx.send(Event::Page(Box::new(page)));
@@ -622,15 +679,11 @@ fn wanted(sh: &Shared, u: &str) -> bool {
         && sh.exclude.as_ref().is_none_or(|re| !re.is_match(u))
 }
 
-fn throttle(sh: &Shared) {
-    let wait = {
-        let mut next = sh.next_slot.lock().unwrap();
-        let now = Instant::now();
-        let slot = (*next).max(now);
-        *next = slot + sh.delay;
-        slot - now
-    };
-    thread::sleep(wait);
+fn throttle(sh: &Shared, url: &str) {
+    let wait = sh.hosts.reserve(&host_key(url), sh.delay);
+    if !wait.is_zero() {
+        thread::sleep(wait);
+    }
 }
 
 struct Response {
@@ -682,8 +735,8 @@ fn fetch_as(
             })
             .unwrap_or(5)
             .clamp(1, 30);
-        let mut next = sh.next_slot.lock().unwrap();
-        *next = (*next).max(Instant::now() + Duration::from_secs(secs));
+        sh.hosts
+            .push_back(&host_key(url), Instant::now() + Duration::from_secs(secs));
     }
     fetch_once(sh, url, head, limit, accept, None)
 }
@@ -696,7 +749,7 @@ fn fetch_once(
     accept: &str,
     user_agent: Option<&str>,
 ) -> Result<Response, crate::net::FetchError> {
-    throttle(sh);
+    throttle(sh, url);
     let t0 = Instant::now();
     let req = if head {
         sh.client.head(url)
@@ -1297,7 +1350,7 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
         // JavaScript rendering: links that only exist after rendering are followed too.
         let js_links = match sh.renderer.get() {
             Some(pool) if !sh.stop.load(Ordering::Relaxed) => {
-                throttle(sh);
+                throttle(sh, &job.url);
                 let (r, links) = pool.render(&job.url, page.html.as_deref().unwrap(), &sh.stop);
                 page.rendered = Some(Box::new(r));
                 links

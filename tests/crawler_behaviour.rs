@@ -394,3 +394,73 @@ fn hosts_are_compared_without_port() {
         .expect("localhost URL checked");
     assert!(!localhost.is_internal, "a different host name is external");
 }
+
+fn two_host_delay_crawl(delay_ms: u64) -> (Crawl, std::time::Duration) {
+    let make = || {
+        Server::start(|_, _, _| {
+            let mut s = Site::new();
+            for p in ["/a", "/b", "/c", "/d"] {
+                s.insert(p.into(), html(format!("<p>{p}</p>")));
+            }
+            s.insert("/robots.txt".into(), Route::new(404, "text/plain", ""));
+            s
+        })
+    };
+    let s1 = make();
+    let s2 = make();
+    let seeds: Vec<String> = ["/a", "/b", "/c", "/d"]
+        .into_iter()
+        .flat_map(|p| [s1.url(p), s2.url(p)])
+        .collect();
+    let cfg = Config {
+        threads: 4,
+        delay_ms,
+        check_external: false,
+        check_resources: false,
+        crawl_sitemaps: false,
+        ai_bots: false,
+        ..config()
+    };
+    let t0 = std::time::Instant::now();
+    let c = crawl(&seeds, true, cfg);
+    (c, t0.elapsed())
+}
+
+#[test]
+fn delay_is_per_host() {
+    let (c, elapsed) = two_host_delay_crawl(500);
+    let crawled: Vec<&Page> = c
+        .pages
+        .iter()
+        .filter(|p| p.source != Some(Source::Robots))
+        .collect();
+    assert_eq!(crawled.len(), 8, "all 8 listed pages should be crawled");
+    assert!(
+        crawled.iter().all(|p| p.status == 200),
+        "all 8 pages should have status 200"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(1800)
+            && elapsed <= std::time::Duration::from_millis(3500),
+        "per-host 500ms delay over 2 hosts (5 requests each) should take 1.8s..3.5s, took {elapsed:?}"
+    );
+}
+
+#[test]
+fn delay_zero_is_unchanged() {
+    let (c, elapsed) = two_host_delay_crawl(0);
+    let crawled: Vec<&Page> = c
+        .pages
+        .iter()
+        .filter(|p| p.source != Some(Source::Robots))
+        .collect();
+    assert_eq!(crawled.len(), 8, "all 8 listed pages should be crawled");
+    assert!(
+        crawled.iter().all(|p| p.status == 200),
+        "all 8 pages should have status 200"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(1500),
+        "delay_ms: 0 should finish in under 1.5s, took {elapsed:?}"
+    );
+}

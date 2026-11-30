@@ -41,7 +41,7 @@ OPTIONS:
     --max-urls <N>          Stop after discovering N URLs (default 100000)
     --max-depth <N>         Maximum link depth (default 10)
     --threads <N>           Concurrent requests (default 6)
-    --delay <MS>            Minimum delay between requests in milliseconds
+    --delay <MS>            Minimum delay between requests to the same host, in milliseconds
     --timeout <SECS>        Request timeout (default 20)
     --user-agent <UA>       Custom user agent
     --include <REGEX>       Only crawl internal URLs matching REGEX
