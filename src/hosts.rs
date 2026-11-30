@@ -13,6 +13,7 @@ pub struct HostTable {
 #[derive(Default)]
 pub struct HostState {
     pub next: Option<Instant>,
+    pub backoff: Duration,
 }
 
 /// Lower-case host plus `:port` when the URL has an explicit port; empty string when unparseable.
@@ -37,7 +38,7 @@ impl HostTable {
         let state = map.entry(key.to_string()).or_default();
         let now = Instant::now();
         let slot = state.next.map_or(now, |n| n.max(now));
-        state.next = Some(slot + delay);
+        state.next = Some(slot + delay.max(state.backoff));
         slot - now
     }
 
@@ -52,6 +53,26 @@ impl HostTable {
     pub fn push_back(&self, key: &str, until: Instant) {
         let mut map = self.inner.lock().unwrap();
         let state = map.entry(key.to_string()).or_default();
+        state.next = Some(state.next.map_or(until, |n| n.max(until)));
+    }
+
+    /// A response that was not a 429: halve the host's back-off, so one 429 does not slow the
+    /// rest of a long crawl (gone once it is under 250 ms).
+    pub fn ok(&self, key: &str) {
+        if let Some(s) = self.inner.lock().unwrap().get_mut(key) {
+            s.backoff /= 2;
+            if s.backoff < Duration::from_millis(250) {
+                s.backoff = Duration::ZERO;
+            }
+        }
+    }
+
+    /// Record a 429 from `key`: double the host's minimum gap between requests (1 s to 10 s) and push `next` by `retry_after`.
+    pub fn rate_limited(&self, key: &str, retry_after: Duration) {
+        let mut map = self.inner.lock().unwrap();
+        let state = map.entry(key.to_string()).or_default();
+        state.backoff = (state.backoff * 2).clamp(Duration::from_secs(1), Duration::from_secs(10));
+        let until = Instant::now() + retry_after;
         state.next = Some(state.next.map_or(until, |n| n.max(until)));
     }
 }

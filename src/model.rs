@@ -190,6 +190,10 @@ pub struct Page {
     pub error: Option<String>,
     #[serde(default)]
     pub error_class: Option<crate::net::ErrorClass>,
+    #[serde(default)]
+    pub retries: u8,
+    #[serde(default)]
+    pub first_error_class: Option<crate::net::ErrorClass>,
     pub blocked_by_robots: bool,
     pub content_type: String,
     pub headers: Vec<(String, String)>,

@@ -28,6 +28,8 @@ pub struct Route {
     pub drop: bool,
     /// Served instead when the User-Agent contains the needle (first match wins).
     pub by_ua: Vec<(String, Route)>,
+    /// Stateful sequence of routes, one per request, repeating the last.
+    pub seq: Option<(std::sync::Arc<std::sync::atomic::AtomicUsize>, Vec<Route>)>,
 }
 
 pub const SECURE_HEADERS: [(&str, &str); 6] = [
@@ -111,6 +113,17 @@ pub fn file(content_type: &str, body: impl Into<Vec<u8>>) -> Route {
         .header("ETag", "\"v1\"")
 }
 
+/// Stateful route: answers `routes` in order, one per request, then repeats the last one.
+pub fn sequence(routes: Vec<Route>) -> Route {
+    Route {
+        seq: Some((
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            routes,
+        )),
+        ..Default::default()
+    }
+}
+
 pub type Site = HashMap<String, Route>;
 
 pub fn gz(data: &[u8]) -> Vec<u8> {
@@ -188,6 +201,16 @@ impl Server {
 
     pub fn request_count(&self) -> usize {
         self.log.lock().unwrap().len()
+    }
+
+    /// Number of requests whose target equals `target`.
+    pub fn requests_to(&self, target: &str) -> usize {
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, _, t, _)| t == target)
+            .count()
     }
 }
 
@@ -289,6 +312,16 @@ fn serve(mut s: TcpStream, routes: &Site, log: &Mutex<Vec<(String, String, Strin
         .get(&target)
         .or_else(|| routes.get(path))
         .unwrap_or(&fallback);
+    let route = if let Some((idx, list)) = &route.seq {
+        if list.is_empty() {
+            route
+        } else {
+            let i = idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            &list[i.min(list.len() - 1)]
+        }
+    } else {
+        route
+    };
     let route = route
         .by_ua
         .iter()

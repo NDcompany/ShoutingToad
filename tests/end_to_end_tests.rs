@@ -194,7 +194,16 @@ fn main_site(b: &str, e: &str, port: u16) -> Site {
     page!("/status/300", Route::new(300, "text/html", ""));
     linked.push(format!("{e}/status/300"));
     for code in STATUS_CODES {
-        page!(format!("/status/{code}"), error(code));
+        // A 429 holds its host for Retry-After (default 5 s) three times over: keep it short.
+        let r = error(code);
+        page!(
+            format!("/status/{code}"),
+            if code == 429 {
+                r.header("Retry-After", "1")
+            } else {
+                r
+            }
+        );
         linked.push(format!("{e}/status/{code}"));
     }
     page!("/hang", g("/hang", "Hanging page").route().delay(5000));

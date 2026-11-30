@@ -773,6 +773,29 @@ pub fn ai_bots_csv(crawl: &Crawl) -> String {
     out
 }
 
+/// Retried URLs (HTTP 429), or `None` when no page was retried.
+pub fn retry_pass_csv(crawl: &Crawl) -> Option<String> {
+    let mut rows = crawl.pages.iter().filter(|p| p.retries > 0).peekable();
+    rows.peek()?;
+    let mut out = row(&cells![
+        "url",
+        "first_class",
+        "retries",
+        "final_class",
+        "final_status"
+    ]);
+    for p in rows {
+        out.push_str(&row(&cells![
+            p.url,
+            p.first_error_class.map(|c| c.label()).unwrap_or(""),
+            p.retries,
+            p.error_class.map(|c| c.label()).unwrap_or(""),
+            p.status,
+        ]));
+    }
+    Some(out)
+}
+
 /// GitHub Actions workflow that runs a headless crawl on every push and on a schedule. With
 /// `baseline`, the last passing crawl is kept in the Actions cache and the job fails only on
 /// issues that are new since then.

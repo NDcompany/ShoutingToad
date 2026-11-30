@@ -612,6 +612,10 @@ fn response_codes(v: &mut Vec<Check>) {
         "Images, CSS or JavaScript files disallowed by robots.txt. Search engines cannot render the page the way visitors see it.",
         "Allow crawling of CSS, JavaScript and image paths in robots.txt.",
         |p, _| p.is_internal && p.blocked_by_robots && matches!(p.source, Some(Source::Image) | Some(Source::Script) | Some(Source::Stylesheet)));
+    add!(v, "response.rate_limited_not_checked", CAT, Warning, Medium, "Rate Limited, Not Checked",
+        "The server kept answering 429 Too Many Requests, even after waiting for its Retry-After and a retry pass at the end. These URLs were not checked; they are not broken.",
+        "Crawl again later or more slowly (--delay, fewer --threads), or ask the site owner to allow the crawler.",
+        |p, _| p.error_class == Some(crate::net::ErrorClass::RateLimited));
 
     let errors: [(&str, &str, &str); 4] = [
         ("timeout", "Timeout", "The server did not respond within the timeout."),

@@ -58,6 +58,8 @@ OPTIONS:
     --no-resources          Do not check images, CSS and JavaScript
     --no-sitemaps           Do not crawl URLs found only in XML sitemaps
     --no-ai-bots            Skip the AI crawler access test after the crawl
+    --max-retry-after <SECS>  Longest Retry-After to wait for on a 429 (default 300)
+    --no-retry-pass         Do not retry rate-limited URLs at the end of the crawl
     --render                Render pages with the Chrome/Edge installed on this computer
                             (compares raw and rendered HTML; adds contrast and focus checks)
     --chrome <PATH>         Browser to render with (default: detect Chrome, Chromium, Edge)
@@ -83,8 +85,8 @@ OPTIONS:
 
 OUTPUT FILES:
     crawl, list: report.html, issues.csv, issue_urls.csv, internal.csv, inlinks.csv,
-        outlinks.csv, images.csv, redirects.csv, ai_bots.csv, accessibility.html,
-        accessibility.csv, crawl.shoutingtoad (open in the app)
+        outlinks.csv, images.csv, redirects.csv, ai_bots.csv, retry_pass.csv,
+        accessibility.html, accessibility.csv, crawl.shoutingtoad (open in the app)
     compare, --baseline: comparison.html, comparison.csv (per check),
         comparison_issue_urls.csv (new and fixed URLs), url_changes.csv
     migrate: redirect_map.csv (old,new,confidence,reason), redirects.htaccess,
@@ -185,6 +187,11 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
             "--no-resources" => cfg.check_resources = false,
             "--no-sitemaps" => cfg.crawl_sitemaps = false,
             "--no-ai-bots" => cfg.ai_bots = false,
+            "--max-retry-after" => {
+                cfg.max_retry_after_secs =
+                    num(val("--max-retry-after")?, "--max-retry-after")? as u64
+            }
+            "--no-retry-pass" => cfg.retry_pass = false,
             "--render" => cfg.render = true,
             "--chrome" => {
                 cfg.browser_path = val("--chrome")?;
@@ -345,7 +352,7 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
         &'static str,
         Box<dyn FnOnce() -> std::io::Result<()> + Send + 'a>,
     );
-    let exports: Vec<Export> = vec![
+    let mut exports: Vec<Export> = vec![
         (
             "report.html",
             Box::new(move || {
@@ -401,6 +408,12 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
             Box::new(move || c.save(&project).map_err(std::io::Error::other)),
         ),
     ];
+    if let Some(csv) = report::retry_pass_csv(c) {
+        exports.push((
+            "retry_pass.csv",
+            Box::new(move || file("retry_pass.csv")?.write_all(csv.as_bytes())),
+        ));
+    }
     std::thread::scope(|s| {
         let running: Vec<_> = exports
             .into_iter()

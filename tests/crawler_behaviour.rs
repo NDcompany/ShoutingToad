@@ -464,3 +464,117 @@ fn delay_zero_is_unchanged() {
         "delay_ms: 0 should finish in under 1.5s, took {elapsed:?}"
     );
 }
+
+#[test]
+fn retry_after_then_success() {
+    use shouting_toad::net::ErrorClass;
+
+    let srv = Server::start(|b, _, _| {
+        let mut s = Site::new();
+        let r429 = || Route::new(429, "text/html", "Too Many Requests").header("Retry-After", "2");
+        s.insert(
+            "/target".into(),
+            sequence(vec![
+                r429(),
+                r429(),
+                r429(),
+                Doc::good(b, "/target", "Recovered").route(),
+            ]),
+        );
+        s
+    });
+    let cfg = Config {
+        delay_ms: 0,
+        crawl_sitemaps: false,
+        ai_bots: false,
+        ..config()
+    };
+    let t0 = std::time::Instant::now();
+    let c = crawl(&[srv.url("/target")], true, cfg);
+    let elapsed = t0.elapsed();
+    let p = get(&c, &srv, "/target").expect("page should be present");
+    assert_eq!(p.status, 200);
+    assert_eq!(p.retries, 3);
+    assert_eq!(p.first_error_class, Some(ErrorClass::RateLimited));
+    assert_eq!(p.error_class, None);
+    assert!(
+        elapsed >= std::time::Duration::from_secs(6),
+        "expected >= 6s for three 2s Retry-After waits, took {elapsed:?}"
+    );
+    assert_eq!(srv.requests_to("/target"), 4);
+}
+
+#[test]
+fn still_rate_limited_is_not_broken() {
+    use shouting_toad::net::ErrorClass;
+
+    let srv = Server::start(|b, _, _| {
+        let mut s = site(
+            b,
+            &[("/", linking(b, "/", &["/limited"]))],
+            vec![(
+                "/limited",
+                Route::new(429, "text/html", "Too Many Requests").header("Retry-After", "1"),
+            )],
+        );
+        s.insert("/robots.txt".into(), Route::new(404, "text/plain", ""));
+        s
+    });
+    let cfg = Config {
+        delay_ms: 0,
+        crawl_sitemaps: false,
+        ai_bots: false,
+        ..config()
+    };
+    let c = crawl(&[srv.url("/")], false, cfg);
+    let limited_url = srv.url("/limited");
+    let limited_pages: Vec<&Page> = c.pages.iter().filter(|p| p.url == limited_url).collect();
+    assert_eq!(limited_pages.len(), 1, "no duplicate pages for /limited");
+    let lp = limited_pages[0];
+    assert_eq!(lp.status, 429);
+    assert_eq!(lp.error_class, Some(ErrorClass::RateLimited));
+
+    let audit = shouting_toad::audit::run(&c);
+    let rl_idx = shouting_toad::checks::find("response.rate_limited_not_checked").unwrap();
+    let rl_hits = &audit.hits[rl_idx];
+    assert!(
+        rl_hits.iter().any(|&i| c.pages[i].url == limited_url),
+        "response.rate_limited_not_checked should hit /limited"
+    );
+    let broken_idx = shouting_toad::checks::find("links.internal_broken").unwrap();
+    let home_url = srv.url("/");
+    assert!(
+        !audit.hits[broken_idx]
+            .iter()
+            .any(|&i| c.pages[i].url == home_url),
+        "links.internal_broken must not hit / linking to 429 /limited"
+    );
+}
+
+#[test]
+fn retry_after_is_capped() {
+    let srv = Server::start(|_, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/capped".into(),
+            Route::new(429, "text/html", "Too Many Requests").header("Retry-After", "9999"),
+        );
+        s
+    });
+    let cfg = Config {
+        max_retry_after_secs: 1,
+        retry_pass: false,
+        crawl_sitemaps: false,
+        ai_bots: false,
+        ..config()
+    };
+    let t0 = std::time::Instant::now();
+    let c = crawl(&[srv.url("/capped")], true, cfg);
+    let elapsed = t0.elapsed();
+    let p = get(&c, &srv, "/capped").expect("page should be present");
+    assert_eq!(p.status, 429);
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "capped Retry-After should finish under 10s, took {elapsed:?}"
+    );
+}

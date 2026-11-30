@@ -57,6 +57,10 @@ pub struct Config {
     pub browser_path: String,
     /// Browser tabs rendering at once (never more than `threads`).
     pub render_tabs: usize,
+    /// Longest Retry-After to wait for on a 429, in seconds.
+    pub max_retry_after_secs: u64,
+    /// Retry rate-limited URLs once more at the end of the crawl.
+    pub retry_pass: bool,
 }
 
 impl Default for Config {
@@ -84,6 +88,8 @@ impl Default for Config {
             render: false,
             browser_path: String::new(),
             render_tabs: 4,
+            max_retry_after_secs: 300,
+            retry_pass: true,
         }
     }
 }
@@ -149,6 +155,23 @@ struct Job {
     source: Source,
     /// First URL of the redirect chain that led here; empty when this job starts one.
     origin: String,
+    tries: u8,
+    retries: u8,
+    first_error_class: Option<crate::net::ErrorClass>,
+}
+
+impl Job {
+    fn new(url: String, depth: usize, source: Source, origin: String) -> Self {
+        Self {
+            url,
+            depth,
+            source,
+            origin,
+            tries: 0,
+            retries: 0,
+            first_error_class: None,
+        }
+    }
 }
 
 struct Delayed {
@@ -222,6 +245,8 @@ struct Shared {
     /// Rule-pack tests evaluated at parse time, fixed for the whole crawl.
     rules: Option<Arc<crate::rules::Active>>,
     renderer: std::sync::OnceLock<crate::render::Pool>,
+    held: Mutex<Vec<(Job, Page)>>,
+    in_retry_pass: AtomicBool,
     tx: Sender<Event>,
 }
 
@@ -299,6 +324,8 @@ pub fn start(seeds: Vec<String>, list_mode: bool, cfg: Config) -> Result<Handle,
         root_domain,
         ai_sample: Default::default(),
         renderer: std::sync::OnceLock::new(),
+        held: Mutex::new(Vec::new()),
+        in_retry_pass: AtomicBool::new(false),
         tx,
     });
 
@@ -371,12 +398,8 @@ fn run(sh: Arc<Shared>, seeds: Vec<Url>) {
         let mut q = sh.queue.lock().unwrap();
         for u in &seeds {
             if q.seen.insert(u.to_string()) {
-                q.jobs.push_back(Job {
-                    url: u.to_string(),
-                    depth: 0,
-                    source: Source::Seed,
-                    origin: String::new(),
-                });
+                q.jobs
+                    .push_back(Job::new(u.to_string(), 0, Source::Seed, String::new()));
             }
         }
     }
@@ -390,16 +413,55 @@ fn run(sh: Arc<Shared>, seeds: Vec<Url>) {
                 break;
             }
             if is_internal(&sh, u) && wanted(&sh, u) && q.seen.insert(u.clone()) {
-                q.jobs.push_back(Job {
-                    url: u.clone(),
-                    depth: 1,
-                    source: Source::Sitemap,
-                    origin: String::new(),
-                });
+                q.jobs
+                    .push_back(Job::new(u.clone(), 1, Source::Sitemap, String::new()));
             }
         }
         drop(q);
         run_workers(&sh);
+    }
+
+    // Retry pass for URLs that kept returning 429 during the main crawl.
+    let held = std::mem::take(&mut *sh.held.lock().unwrap());
+    if !held.is_empty() {
+        if !sh.stop.load(Ordering::Relaxed) {
+            let _ = sh.tx.send(Event::Log(format!(
+                "Retry pass: {} rate-limited URLs",
+                held.len()
+            )));
+            let deadline = Instant::now() + Duration::from_secs(sh.cfg.max_retry_after_secs.max(1));
+            loop {
+                if sh.stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                    break;
+                }
+                let still_waiting = held.iter().any(|(j, _)| {
+                    sh.hosts
+                        .ready_at(&host_key(&j.url))
+                        .is_some_and(|t| t > Instant::now())
+                });
+                if !still_waiting {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+        }
+        if sh.stop.load(Ordering::Relaxed) {
+            for (job, mut page) in held {
+                finalize_retries(&mut page, &job);
+                let _ = sh.tx.send(Event::Page(Box::new(page)));
+            }
+        } else {
+            sh.in_retry_pass.store(true, Ordering::Relaxed);
+            {
+                let mut q = sh.queue.lock().unwrap();
+                for (mut job, _) in held {
+                    job.tries = 0;
+                    job.retries = job.retries.saturating_add(1);
+                    q.jobs.push_back(job);
+                }
+            }
+            run_workers(&sh);
+        }
     }
     drop(_close);
     // List mode audits given URLs (often old, redirecting ones): no "site" to test bots on.
@@ -606,7 +668,7 @@ fn worker(sh: Arc<Shared>) {
 
         // A panic on hostile input must not kill the worker: it would leave `active` raised and
         // the crawl waiting forever.
-        let (page, discovered) =
+        let (mut page, discovered) =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| process(&sh, &job)))
                 .unwrap_or_else(|_| {
                     let mut page = base_page(
@@ -620,6 +682,59 @@ fn worker(sh: Arc<Shared>) {
                     page.status_text = "Internal error while processing this URL".into();
                     (page, Vec::new())
                 });
+        if page.status == 429 && !sh.stop.load(Ordering::Relaxed) {
+            let first_class = job
+                .first_error_class
+                .or(page.error_class)
+                .or(Some(crate::net::ErrorClass::RateLimited));
+            if job.tries < 2 {
+                let at = sh
+                    .hosts
+                    .ready_at(&host_key(&job.url))
+                    .unwrap_or_else(Instant::now);
+                let mut retry = job;
+                retry.tries += 1;
+                retry.retries = retry.retries.saturating_add(1);
+                retry.first_error_class = first_class;
+                let (queued, active) = {
+                    let mut q = sh.queue.lock().unwrap();
+                    let seq = q.seq;
+                    q.seq += 1;
+                    q.delayed.push(Delayed {
+                        at,
+                        seq,
+                        job: retry,
+                    });
+                    q.active -= 1;
+                    (q.jobs.len() + q.delayed.len(), q.active)
+                };
+                sh.cv.notify_all();
+                let _ = sh.tx.send(Event::Progress {
+                    crawled: sh.crawled.load(Ordering::Relaxed),
+                    queued,
+                    active,
+                });
+                continue;
+            }
+            if sh.cfg.retry_pass && !sh.in_retry_pass.load(Ordering::Relaxed) {
+                let mut held_job = job;
+                held_job.first_error_class = first_class;
+                sh.held.lock().unwrap().push((held_job, page));
+                let (queued, active) = {
+                    let mut q = sh.queue.lock().unwrap();
+                    q.active -= 1;
+                    (q.jobs.len() + q.delayed.len(), q.active)
+                };
+                sh.cv.notify_all();
+                let _ = sh.tx.send(Event::Progress {
+                    crawled: sh.crawled.load(Ordering::Relaxed),
+                    queued,
+                    active,
+                });
+                continue;
+            }
+        }
+        finalize_retries(&mut page, &job);
         if sh.cfg.ai_bots {
             sh.ai_sample.note(&page);
         }
@@ -644,6 +759,13 @@ fn worker(sh: Arc<Shared>) {
             queued,
             active,
         });
+    }
+}
+
+fn finalize_retries(page: &mut Page, job: &Job) {
+    page.retries = job.retries;
+    if job.retries > 0 {
+        page.first_error_class = job.first_error_class;
     }
 }
 
@@ -718,12 +840,8 @@ fn fetch_as(
     limit: usize,
     accept: &str,
 ) -> Result<Response, crate::net::FetchError> {
-    // 429 means this crawl is being rate limited: back off (honouring Retry-After) and retry.
-    for _ in 0..2 {
-        let r = fetch_once(sh, url, head, limit, accept, None)?;
-        if r.status != 429 || sh.stop.load(Ordering::Relaxed) {
-            return Ok(r);
-        }
+    let r = fetch_once(sh, url, head, limit, accept, None)?;
+    if r.status == 429 && !sh.stop.load(Ordering::Relaxed) {
         // Retry-After is seconds or an HTTP date.
         let secs = header(&r.headers, "retry-after")
             .and_then(|v| {
@@ -734,11 +852,11 @@ fn fetch_as(
                 })
             })
             .unwrap_or(5)
-            .clamp(1, 30);
+            .clamp(1, sh.cfg.max_retry_after_secs.max(1));
         sh.hosts
-            .push_back(&host_key(url), Instant::now() + Duration::from_secs(secs));
+            .rate_limited(&host_key(url), Duration::from_secs(secs));
     }
-    fetch_once(sh, url, head, limit, accept, None)
+    Ok(r)
 }
 
 fn fetch_once(
@@ -769,6 +887,9 @@ fn fetch_once(
             msg: describe_error(e),
         })?;
     let status = resp.status();
+    if status.as_u16() != 429 {
+        sh.hosts.ok(&host_key(url));
+    }
     let headers: Vec<(String, String)> = resp
         .headers()
         .iter()
@@ -1269,7 +1390,7 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
         };
         match fetch_as(sh, &job.url, true, 0, accept) {
             Ok(r)
-                if r.status >= 400
+                if (r.status >= 400 && r.status != 429)
                     || (r.status == 200
                         && is_resource
                         && header(&r.headers, "content-length").is_none()) =>
@@ -1302,16 +1423,16 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
     if let Some(loc) = &page.redirect_to {
         let target_internal = is_internal(sh, loc);
         if target_internal || sh.cfg.check_external {
-            found.push(Job {
-                url: loc.clone(),
-                depth: job.depth,
-                source: Source::Redirect,
-                origin: if job.origin.is_empty() {
+            found.push(Job::new(
+                loc.clone(),
+                job.depth,
+                Source::Redirect,
+                if job.origin.is_empty() {
                     job.url.clone()
                 } else {
                     job.origin.clone()
                 },
-            });
+            ));
         }
     }
 
@@ -1367,20 +1488,20 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
             }
             if is_internal(sh, &l.url) {
                 if follow_links && wanted(sh, &l.url) {
-                    found.push(Job {
-                        url: l.url.clone(),
-                        depth: next_depth,
-                        source: Source::Link,
-                        origin: String::new(),
-                    });
+                    found.push(Job::new(
+                        l.url.clone(),
+                        next_depth,
+                        Source::Link,
+                        String::new(),
+                    ));
                 }
             } else if sh.cfg.check_external {
-                found.push(Job {
-                    url: l.url.clone(),
-                    depth: next_depth,
-                    source: Source::Link,
-                    origin: String::new(),
-                });
+                found.push(Job::new(
+                    l.url.clone(),
+                    next_depth,
+                    Source::Link,
+                    String::new(),
+                ));
             }
         }
         if sh.cfg.check_resources {
@@ -1392,12 +1513,7 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
                 .chain(d.stylesheets.iter().map(|s| (s, Source::Stylesheet)));
             for (u, src) in res {
                 if is_internal(sh, u) || sh.cfg.check_external {
-                    found.push(Job {
-                        url: u.clone(),
-                        depth: next_depth,
-                        source: src,
-                        origin: String::new(),
-                    });
+                    found.push(Job::new(u.clone(), next_depth, src, String::new()));
                 }
             }
         }
@@ -1416,12 +1532,7 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
                 .chain(d.amphtml.iter().map(|u| (u, Source::Amp)));
             for (u, src) in related {
                 if is_internal(sh, u) && next_depth <= sh.cfg.max_depth && wanted(sh, u) {
-                    found.push(Job {
-                        url: u.clone(),
-                        depth: next_depth,
-                        source: src,
-                        origin: String::new(),
-                    });
+                    found.push(Job::new(u.clone(), next_depth, src, String::new()));
                 }
             }
         }
