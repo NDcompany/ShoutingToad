@@ -578,3 +578,41 @@ fn retry_after_is_capped() {
         "capped Retry-After should finish under 10s, took {elapsed:?}"
     );
 }
+
+#[test]
+fn local_failure_is_retried_once() {
+    use shouting_toad::net::{classify, ErrorClass};
+
+    let target = "http://127.0.0.1:0/";
+    let probe = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .unwrap()
+        .get(target)
+        .send();
+    let class = probe.err().map(|e| classify(&e));
+    if class != Some(ErrorClass::LocalIo) {
+        eprintln!("note: {target} classified as {class:?} on this OS, skipping");
+        return;
+    }
+
+    let cfg = Config {
+        delay_ms: 0,
+        crawl_sitemaps: false,
+        ai_bots: false,
+        respect_robots: false,
+        ..config()
+    };
+    let t0 = std::time::Instant::now();
+    let c = crawl(&[target.to_string()], true, cfg);
+    let elapsed = t0.elapsed();
+    let matches: Vec<&Page> = c.pages.iter().filter(|p| p.url == target).collect();
+    assert_eq!(matches.len(), 1, "page should arrive once: {matches:?}");
+    let p = matches[0];
+    assert_eq!(p.retries, 1);
+    assert_eq!(p.first_error_class, Some(ErrorClass::LocalIo));
+    assert!(
+        elapsed >= std::time::Duration::from_secs(10),
+        "retry pass should wait 10s for local errors, took {elapsed:?}"
+    );
+}

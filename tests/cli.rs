@@ -227,3 +227,58 @@ fn list_command_and_misc_commands() {
     assert_eq!(run(&["frobnicate"]).0, 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn max_local_errors_exits_3() {
+    use shouting_toad::net::{classify, ErrorClass};
+
+    let bad = "http://127.0.0.1:0/";
+    let probe = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .unwrap()
+        .get(bad)
+        .send();
+    let class = probe.err().map(|e| classify(&e));
+    if class != Some(ErrorClass::LocalIo) {
+        eprintln!("note: {bad} classified as {class:?} on this OS, skipping");
+        return;
+    }
+
+    let srv = Server::start(|b, _, _| clean_site(b));
+    let dir = out_dir("max_local_errors");
+    std::fs::create_dir_all(&dir).unwrap();
+    let list = dir.join("urls.txt");
+    std::fs::write(&list, format!("{bad}\n{}\n", srv.url("/about"))).unwrap();
+
+    let out_fail = dir.join("out_fail");
+    let (code, stdout, stderr) = run(&[
+        "list",
+        list.to_str().unwrap(),
+        "--out",
+        out_fail.to_str().unwrap(),
+        "--max-local-errors",
+        "10",
+        "--no-retry-pass",
+        "--quiet",
+    ]);
+    assert_eq!(code, 3, "{stdout}\n{stderr}");
+    assert!(
+        std::fs::metadata(out_fail.join("internal.csv")).is_ok_and(|m| m.len() > 0),
+        "internal.csv must still be written on exit 3"
+    );
+
+    let out_ok = dir.join("out_ok");
+    let (code, stdout, stderr) = run(&[
+        "list",
+        list.to_str().unwrap(),
+        "--out",
+        out_ok.to_str().unwrap(),
+        "--max-local-errors",
+        "60",
+        "--no-retry-pass",
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

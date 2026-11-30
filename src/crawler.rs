@@ -421,28 +421,42 @@ fn run(sh: Arc<Shared>, seeds: Vec<Url>) {
         run_workers(&sh);
     }
 
-    // Retry pass for URLs that kept returning 429 during the main crawl.
+    // Retry pass for URLs that kept returning 429 or failed with a local/temporary error.
     let held = std::mem::take(&mut *sh.held.lock().unwrap());
     if !held.is_empty() {
+        let has_local = held
+            .iter()
+            .any(|(_, p)| p.error_class.is_some_and(|c| c.is_local()));
+        let has_429 = held.iter().any(|(_, p)| p.status == 429);
         if !sh.stop.load(Ordering::Relaxed) {
-            let _ = sh.tx.send(Event::Log(format!(
-                "Retry pass: {} rate-limited URLs",
-                held.len()
-            )));
-            let deadline = Instant::now() + Duration::from_secs(sh.cfg.max_retry_after_secs.max(1));
-            loop {
-                if sh.stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
-                    break;
+            let _ = sh
+                .tx
+                .send(Event::Log(format!("Retry pass: {} URLs", held.len())));
+            if has_local {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !sh.stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(200));
                 }
-                let still_waiting = held.iter().any(|(j, _)| {
-                    sh.hosts
-                        .ready_at(&host_key(&j.url))
-                        .is_some_and(|t| t > Instant::now())
-                });
-                if !still_waiting {
-                    break;
+            }
+            if has_429 {
+                let deadline =
+                    Instant::now() + Duration::from_secs(sh.cfg.max_retry_after_secs.max(1));
+                loop {
+                    if sh.stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                        break;
+                    }
+                    let still_waiting = held.iter().any(|(j, p)| {
+                        p.status == 429
+                            && sh
+                                .hosts
+                                .ready_at(&host_key(&j.url))
+                                .is_some_and(|t| t > Instant::now())
+                    });
+                    if !still_waiting {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(200));
                 }
-                thread::sleep(Duration::from_millis(200));
             }
         }
         if sh.stop.load(Ordering::Relaxed) {
@@ -460,7 +474,12 @@ fn run(sh: Arc<Shared>, seeds: Vec<Url>) {
                     q.jobs.push_back(job);
                 }
             }
-            run_workers(&sh);
+            let threads = if has_local {
+                (sh.cfg.threads / 4).max(1)
+            } else {
+                sh.cfg.threads
+            };
+            run_workers_n(&sh, threads);
         }
     }
     drop(_close);
@@ -609,7 +628,11 @@ fn wait_or_stop<T>(sh: &Shared, handles: &[thread::JoinHandle<T>]) -> bool {
 }
 
 fn run_workers(sh: &Arc<Shared>) {
-    let handles: Vec<_> = (0..sh.cfg.threads.clamp(1, 64))
+    run_workers_n(sh, sh.cfg.threads);
+}
+
+fn run_workers_n(sh: &Arc<Shared>, threads: usize) {
+    let handles: Vec<_> = (0..threads.clamp(1, 64))
         .map(|_| {
             let sh = sh.clone();
             thread::spawn(move || worker(sh))
@@ -682,12 +705,13 @@ fn worker(sh: Arc<Shared>) {
                     page.status_text = "Internal error while processing this URL".into();
                     (page, Vec::new())
                 });
-        if page.status == 429 && !sh.stop.load(Ordering::Relaxed) {
-            let first_class = job
-                .first_error_class
-                .or(page.error_class)
-                .or(Some(crate::net::ErrorClass::RateLimited));
-            if job.tries < 2 {
+        if !sh.stop.load(Ordering::Relaxed) {
+            let is_local = page.error_class.is_some_and(|c| c.is_local());
+            if page.status == 429 && job.tries < 2 {
+                let first_class = job
+                    .first_error_class
+                    .or(page.error_class)
+                    .or(Some(crate::net::ErrorClass::RateLimited));
                 let at = sh
                     .hosts
                     .ready_at(&host_key(&job.url))
@@ -716,9 +740,15 @@ fn worker(sh: Arc<Shared>) {
                 });
                 continue;
             }
-            if sh.cfg.retry_pass && !sh.in_retry_pass.load(Ordering::Relaxed) {
+            if (page.status == 429 || is_local)
+                && sh.cfg.retry_pass
+                && !sh.in_retry_pass.load(Ordering::Relaxed)
+            {
                 let mut held_job = job;
-                held_job.first_error_class = first_class;
+                held_job.first_error_class =
+                    held_job.first_error_class.or(page.error_class).or_else(|| {
+                        (page.status == 429).then_some(crate::net::ErrorClass::RateLimited)
+                    });
                 sh.held.lock().unwrap().push((held_job, page));
                 let (queued, active) = {
                     let mut q = sh.queue.lock().unwrap();

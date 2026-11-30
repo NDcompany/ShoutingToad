@@ -990,6 +990,7 @@ fn takes_value(opt: &str) -> bool {
             | "--extract"
             | "--save-html"
             | "--save-html-max-kb"
+            | "--max-local-errors"
     )
 }
 

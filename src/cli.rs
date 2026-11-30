@@ -59,7 +59,8 @@ OPTIONS:
     --no-sitemaps           Do not crawl URLs found only in XML sitemaps
     --no-ai-bots            Skip the AI crawler access test after the crawl
     --max-retry-after <SECS>  Longest Retry-After to wait for on a 429 (default 300)
-    --no-retry-pass         Do not retry rate-limited URLs at the end of the crawl
+    --no-retry-pass         Do not retry rate-limited and local failures at the end of the crawl
+    --max-local-errors <PCT>  Exit with code 3 when more than PCT percent of URLs failed on our side (local network or DNS) after the retry pass (default 3)
     --render                Render pages with the Chrome/Edge installed on this computer
                             (compares raw and rendered HTML; adds contrast and focus checks)
     --chrome <PATH>         Browser to render with (default: detect Chrome, Chromium, Edge)
@@ -99,7 +100,8 @@ OUTPUT FILES:
 
 EXIT CODES:
     0 success, 1 error, 2 --fail-on / --fail-on-new threshold reached, or
-    validate-redirects found a wrong redirect";
+    validate-redirects found a wrong redirect,
+    3 too many local network or DNS failures (--max-local-errors)";
 
 pub fn run(args: Vec<String>) -> i32 {
     let rest: Vec<String> = args.into_iter().skip(1).collect();
@@ -153,6 +155,7 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
     let mut quiet = false;
     let mut target: Option<String> = None;
     let mut crux = crate::cwv::CruxConfig::default();
+    let mut max_local_errors: f64 = 3.0;
 
     let mut it = args[1..].iter();
     while let Some(a) = it.next() {
@@ -192,6 +195,16 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
                     num(val("--max-retry-after")?, "--max-retry-after")? as u64
             }
             "--no-retry-pass" => cfg.retry_pass = false,
+            "--max-local-errors" => {
+                let raw = val("--max-local-errors")?;
+                let v: f64 = raw
+                    .parse()
+                    .map_err(|_| "--max-local-errors must be a number from 0 to 100".to_string())?;
+                if !v.is_finite() || !(0.0..=100.0).contains(&v) {
+                    return Err("--max-local-errors must be a number from 0 to 100".into());
+                }
+                max_local_errors = v;
+            }
             "--render" => cfg.render = true,
             "--chrome" => {
                 cfg.browser_path = val("--chrome")?;
@@ -469,10 +482,17 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
             .triggered()
             .any(|(i, _)| cat[i].kind == Kind::Issue && cat[i].priority <= lvl)
     });
+    let (local_errors, local_total, local_pct) = local_error_share(&crawl.pages);
     let failed_check = fail_checks.iter().any(|&i| !audit.hits[i].is_empty());
     // ponytail: the process exits right after this; freeing millions of small allocations one
     // by one takes ~10s at 50k URLs, so leave it to the OS.
     std::mem::forget((crawl, audit));
+    if local_pct > max_local_errors {
+        eprintln!(
+            "Failing: {local_errors} of {local_total} URLs ({local_pct:.1}%) failed on our side (local network or DNS), above --max-local-errors {max_local_errors}%. Check the connection and run again."
+        );
+        return Ok(3);
+    }
     if failed_level {
         eprintln!("Failing: issues at or above the --fail-on threshold were found.");
         return Ok(2);
@@ -546,4 +566,64 @@ fn rules_cmd(args: &[String]) -> i32 {
         println!("All rule packs are valid.");
     }
     0
+}
+
+/// `(local_errors, total_non_meta, pct)` for pages excluding robots.txt and sitemap pages.
+fn local_error_share(pages: &[crate::model::Page]) -> (usize, usize, f64) {
+    let mut total = 0usize;
+    let mut local = 0usize;
+    for p in pages {
+        if matches!(
+            p.source,
+            Some(crate::model::Source::Robots | crate::model::Source::Sitemap)
+        ) {
+            continue;
+        }
+        total += 1;
+        if p.error_class.is_some_and(|c| c.is_local()) {
+            local += 1;
+        }
+    }
+    let pct = if total == 0 {
+        0.0
+    } else {
+        (local as f64) * 100.0 / (total as f64)
+    };
+    (local, total, pct)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Page, Source};
+    use crate::net::ErrorClass;
+
+    fn page(source: Option<Source>, error_class: Option<ErrorClass>) -> Page {
+        Page {
+            source,
+            error_class,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn local_error_share_counts_only_non_meta_pages() {
+        let mut pages: Vec<Page> = (0..96).map(|_| page(Some(Source::Link), None)).collect();
+        pages.extend((0..4).map(|_| page(Some(Source::Link), Some(ErrorClass::LocalIo))));
+        pages.push(page(Some(Source::Robots), Some(ErrorClass::DnsTemporary)));
+        pages.push(page(Some(Source::Sitemap), Some(ErrorClass::LocalIo)));
+
+        let (local, total, pct) = local_error_share(&pages);
+        assert_eq!((local, total), (4, 100));
+        assert!(pct > 3.0);
+
+        let mut at_limit: Vec<Page> = (0..97).map(|_| page(Some(Source::Link), None)).collect();
+        at_limit.extend((0..3).map(|_| page(Some(Source::Link), Some(ErrorClass::DnsTemporary))));
+        at_limit.push(page(Some(Source::Robots), Some(ErrorClass::LocalIo)));
+        at_limit.push(page(Some(Source::Sitemap), Some(ErrorClass::LocalIo)));
+
+        let (local, total, pct) = local_error_share(&at_limit);
+        assert_eq!((local, total), (3, 100));
+        assert!(pct <= 3.0);
+    }
 }

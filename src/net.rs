@@ -43,6 +43,10 @@ impl ErrorClass {
             ErrorClass::Other => "other",
         }
     }
+
+    pub fn is_local(self) -> bool {
+        matches!(self, ErrorClass::DnsTemporary | ErrorClass::LocalIo)
+    }
 }
 
 #[derive(Clone, Debug)]
