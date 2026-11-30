@@ -43,6 +43,9 @@ OPTIONS:
     --user-agent <UA>       Custom user agent
     --include <REGEX>       Only crawl internal URLs matching REGEX
     --exclude <REGEX>       Skip internal URLs matching REGEX
+    --search <REGEX>        Count matches of REGEX in each page's HTML source
+    --extract <REGEX>       Save each match of REGEX (its first group, if any) from
+                            each page's HTML source, up to 50 a page
     --subdomains            Treat subdomains as internal
     --ignore-robots         Do not obey robots.txt
     --no-external           Do not check external links
@@ -157,6 +160,8 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
             "--user-agent" => cfg.user_agent = val("--user-agent")?,
             "--include" => cfg.include = val("--include")?,
             "--exclude" => cfg.exclude = val("--exclude")?,
+            "--search" => cfg.custom_search = val("--search")?,
+            "--extract" => cfg.custom_extract = val("--extract")?,
             "--subdomains" => cfg.crawl_subdomains = true,
             "--ignore-robots" => cfg.respect_robots = false,
             "--no-external" => cfg.check_external = false,

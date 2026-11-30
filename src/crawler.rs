@@ -1228,7 +1228,7 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
         page.custom_extract = re
             .captures_iter(&text)
             .filter_map(|c| c.get(1).or(c.get(0)).map(|m| m.as_str().trim().to_string()))
-            .take(10)
+            .take(50)
             .collect();
     }
     let probes = sh.rules.as_ref().map_or(&[][..], |a| &a.probes[..]);
