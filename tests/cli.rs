@@ -3,7 +3,7 @@
 mod support;
 
 use shouting_toad::checks::catalogue;
-use shouting_toad::model::Crawl;
+use shouting_toad::model::{Crawl, Page, Source};
 use std::path::PathBuf;
 use std::process::Command;
 use support::*;
@@ -463,5 +463,217 @@ fn extract_max_caps_matches() {
     assert_eq!(custom_vals[0], "x0");
     assert_eq!(custom_vals[69], "x69");
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ndjson_has_one_line_per_url() {
+    let srv = Server::start(|b, _, _| clean_site(b));
+    let dir = out_dir("ndjson_both");
+    std::fs::create_dir_all(&dir).unwrap();
+    let list = dir.join("urls.txt");
+    std::fs::write(
+        &list,
+        format!(
+            "{}\n{}\n{}\n",
+            srv.url("/"),
+            srv.url("/about"),
+            srv.url("/contact")
+        ),
+    )
+    .unwrap();
+    let out = dir.join("out");
+    let (code, stdout, stderr) = run(&[
+        "list",
+        list.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--format",
+        "both",
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+
+    let ndjson = std::fs::read_to_string(out.join("pages.ndjson")).expect("pages.ndjson written");
+    let pages: Vec<Page> = ndjson
+        .lines()
+        .map(|l| serde_json::from_str::<Page>(l).expect("each line parses as Page"))
+        .collect();
+    let internal = std::fs::read_to_string(out.join("internal.csv")).expect("internal.csv written");
+    let csv_urls: Vec<&str> = internal
+        .lines()
+        .skip(1)
+        .map(|l| l.split(',').next().unwrap())
+        .collect();
+    assert_eq!(pages.len(), csv_urls.len());
+    let mut ndjson_urls: Vec<&str> = pages.iter().map(|p| p.url.as_str()).collect();
+    let mut csv_sorted = csv_urls;
+    ndjson_urls.sort();
+    csv_sorted.sort();
+    assert_eq!(ndjson_urls, csv_sorted);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn format_ndjson_skips_csv() {
+    let srv = Server::start(|b, _, _| clean_site(b));
+    let dir = out_dir("ndjson_only");
+    std::fs::create_dir_all(&dir).unwrap();
+    let list = dir.join("urls.txt");
+    std::fs::write(&list, format!("{}\n", srv.url("/"))).unwrap();
+    let out = dir.join("out");
+    let (code, stdout, stderr) = run(&[
+        "list",
+        list.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--format",
+        "ndjson",
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(out.join("pages.ndjson").is_file());
+    assert!(out.join("crawl.shoutingtoad").is_file());
+    assert!(out.join("run.json").is_file());
+    assert!(!out.join("internal.csv").exists());
+    assert!(!out.join("report.html").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resume_skips_done_urls() {
+    let srv = Server::start(|b, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/robots.txt".into(),
+            Route::new(200, "text/plain", "User-agent: *\nAllow: /\n"),
+        );
+        for i in 1..=5 {
+            let path = format!("/p{i}");
+            s.insert(
+                path.clone(),
+                Doc::good(b, &path, &format!("Page {i}")).route(),
+            );
+        }
+        s
+    });
+    let dir = out_dir("resume");
+    std::fs::create_dir_all(&dir).unwrap();
+    let list = dir.join("urls.txt");
+    std::fs::write(
+        &list,
+        format!(
+            "{}\n{}\n{}\n",
+            srv.url("/p1"),
+            srv.url("/p2"),
+            srv.url("/p3")
+        ),
+    )
+    .unwrap();
+    let out = dir.join("out");
+    let (code, stdout, stderr) = run(&[
+        "list",
+        list.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--format",
+        "ndjson",
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let page_reqs = || -> usize { (1..=5).map(|i| srv.requests_to(&format!("/p{i}"))).sum() };
+    assert_eq!(page_reqs(), 3);
+
+    // Delete the last line of pages.ndjson and append a torn line.
+    let spool_path = out.join("pages.ndjson");
+    let raw = std::fs::read_to_string(&spool_path).unwrap();
+    let mut lines: Vec<&str> = raw.lines().collect();
+    assert_eq!(lines.len(), 4, "1 robots.txt + 3 listed URLs");
+    lines.pop();
+    let mut torn = lines.join("\n");
+    torn.push_str("\n{\"id\":");
+    std::fs::write(&spool_path, torn).unwrap();
+
+    // Add 2 more URLs and resume.
+    std::fs::write(
+        &list,
+        format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            srv.url("/p1"),
+            srv.url("/p2"),
+            srv.url("/p3"),
+            srv.url("/p4"),
+            srv.url("/p5")
+        ),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(&[
+        "list",
+        list.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--resume",
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("Resuming: 3 pages already done, 3 URLs left"),
+        "{stderr}"
+    );
+    assert_eq!(page_reqs(), 6, "3 initial + 3 new page requests");
+
+    let resumed_raw = std::fs::read_to_string(&spool_path).unwrap();
+    let parsed: Vec<Page> = resumed_raw
+        .lines()
+        .map(|l| serde_json::from_str::<Page>(l).expect("no torn line remains"))
+        .collect();
+    let non_robots: Vec<&Page> = parsed
+        .iter()
+        .filter(|p| p.source != Some(Source::Robots))
+        .collect();
+    assert_eq!(non_robots.len(), 5, "all 5 listed URLs in pages.ndjson");
+    assert_eq!(
+        parsed
+            .iter()
+            .filter(|p| p.source == Some(Source::Robots))
+            .count(),
+        1,
+        "robots.txt must not be duplicated in pages.ndjson"
+    );
+
+    let crawl = Crawl::load(&out.join("crawl.shoutingtoad")).unwrap();
+    assert_eq!(crawl.pages.len(), parsed.len());
+    let mut ids: Vec<usize> = crawl.pages.iter().map(|p| p.id).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), crawl.pages.len(), "page ids must stay unique");
+    assert_eq!(
+        crawl
+            .pages
+            .iter()
+            .filter(|p| p.source != Some(Source::Robots))
+            .count(),
+        5
+    );
+
+    // Resuming again when all URLs are done skips the crawl and goes straight to reports.
+    let (code, stdout, stderr) = run(&[
+        "list",
+        list.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--resume",
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("Resuming: 6 pages already done, 0 URLs left"),
+        "{stderr}"
+    );
+    assert_eq!(
+        page_reqs(),
+        6,
+        "no new page requests when all URLs are done"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

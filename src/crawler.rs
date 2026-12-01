@@ -64,6 +64,9 @@ pub struct Config {
     pub max_retry_after_secs: u64,
     /// Retry rate-limited URLs once more at the end of the crawl.
     pub retry_pass: bool,
+    /// First page id assigned by [`Shared::ids`] (used when resuming).
+    #[serde(skip)]
+    pub first_id: usize,
 }
 
 impl Default for Config {
@@ -94,6 +97,7 @@ impl Default for Config {
             render_tabs: 4,
             max_retry_after_secs: 300,
             retry_pass: true,
+            first_id: 1,
         }
     }
 }
@@ -297,6 +301,7 @@ pub fn start(seeds: Vec<String>, list_mode: bool, cfg: Config) -> Result<Handle,
     let (tx, rx) = channel();
     let stop = Arc::new(AtomicBool::new(false));
     let pause = Arc::new(AtomicBool::new(false));
+    let first_id = cfg.first_id.max(1);
     let shared = Arc::new(Shared {
         include: opt_regex(&cfg.include, "Include")?,
         exclude: opt_regex(&cfg.exclude, "Exclude")?,
@@ -326,7 +331,7 @@ pub fn start(seeds: Vec<String>, list_mode: bool, cfg: Config) -> Result<Handle,
         stop: stop.clone(),
         pause: pause.clone(),
         hosts: HostTable::default(),
-        ids: AtomicUsize::new(1),
+        ids: AtomicUsize::new(first_id),
         crawled: AtomicUsize::new(0),
         robots: Mutex::new(HashMap::new()),
         robots_rows: Mutex::new(HashMap::new()),

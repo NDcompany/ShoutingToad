@@ -1051,6 +1051,7 @@ fn takes_value(opt: &str) -> bool {
             | "--save-html-max-kb"
             | "--max-retry-after"
             | "--max-local-errors"
+            | "--format"
     )
 }
 

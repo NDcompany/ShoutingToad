@@ -88,6 +88,8 @@ const OPT_CRAWL_TAIL: &str =
     --badge <FILE>          Write an SEO health score badge (SVG)
     --rules <PATH>          Add the checks in a rule pack file, or in every .toml pack
                             in a folder (repeatable; see docs/rule-packs.md)
+    --format <csv|ndjson|both>  csv (default) writes the CSV and HTML reports; ndjson writes pages.ndjson, one JSON object per URL (see docs/ndjson.md); both writes all
+    --resume                Continue a list run that stopped, in the same --out folder: URLs already in pages.ndjson are skipped
     --quiet                 Only print the summary";
 const OPT_COMPARE: &str =
     "    --fail-on-new <LEVEL>   Exit with code 2 if any new Issue of this priority or higher
@@ -215,6 +217,28 @@ pub fn run(args: Vec<String>) -> i32 {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Csv,
+    Ndjson,
+    Both,
+}
+
+impl Format {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "csv" => Ok(Format::Csv),
+            "ndjson" => Ok(Format::Ndjson),
+            "both" => Ok(Format::Both),
+            _ => Err(format!("--format must be csv, ndjson or both (got '{s}')")),
+        }
+    }
+
+    fn writes_ndjson(self) -> bool {
+        matches!(self, Format::Ndjson | Format::Both)
+    }
+}
+
 pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
     let list_mode = args[0] == "list";
     let mut cfg = Config::default();
@@ -224,6 +248,8 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
     let mut rule_paths: Vec<PathBuf> = Vec::new();
     let mut gate = Gate::default();
     let mut quiet = false;
+    let mut format: Option<Format> = None;
+    let mut resume = false;
     let mut target: Option<String> = None;
     let mut crux = crate::cwv::CruxConfig::default();
     let mut max_local_errors: f64 = 3.0;
@@ -288,6 +314,8 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
             "--crux-key" => crux.api_key = val("--crux-key")?,
             "--crux-max-urls" => crux.max_urls = num(val("--crux-max-urls")?, "--crux-max-urls")?,
             "--quiet" | "-q" => quiet = true,
+            "--format" => format = Some(Format::parse(&val("--format")?)?),
+            "--resume" => resume = true,
             "--fail-on" => fail_on = Some(compare::parse_level(&val("--fail-on")?)?),
             "--fail-on-check" => fail_check_ids.push(val("--fail-on-check")?),
             "--rules" => rule_paths.push(PathBuf::from(val("--rules")?)),
@@ -297,6 +325,23 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
         }
     }
     gate.check()?;
+    if resume && !list_mode {
+        return Err("--resume is only allowed with `list`".into());
+    }
+    if resume && !out.is_dir() {
+        return Err(format!(
+            "--resume needs an existing --out folder ({})",
+            out.display()
+        ));
+    }
+    let format = match (resume, format) {
+        (true, Some(Format::Csv)) => {
+            return Err("--resume cannot be used with --format csv".into());
+        }
+        (true, Some(f)) => f,
+        (true, None) => Format::Ndjson,
+        (false, f) => f.unwrap_or(Format::Csv),
+    };
     if !rule_paths.is_empty() {
         let (packs, problems) = rules::load_paths(&rule_paths);
         if !problems.is_empty() {
@@ -329,7 +374,7 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
     } else {
         "crawl needs a URL"
     })?;
-    let seeds: Vec<String> = if list_mode {
+    let mut seeds: Vec<String> = if list_mode {
         std::fs::read_to_string(&target)
             .map_err(|e| format!("could not read {target}: {e}"))?
             .lines()
@@ -347,16 +392,40 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
         vec![target.clone()]
     };
 
-    if cfg.render {
-        if let Err(e) = crate::render::find_browser(&cfg.browser_path) {
-            eprintln!("warning: {e}");
-        }
-    }
     let start_url = seeds
         .first()
         .and_then(|s| crawler::normalize_url(s).ok())
         .map(|u| u.to_string())
         .unwrap_or_default();
+    let mut spooled_pages = Vec::new();
+    let mut done_urls = std::collections::HashSet::new();
+    if resume {
+        spooled_pages = read_spool(&out.join("pages.ndjson"))?;
+        for p in &spooled_pages {
+            done_urls.insert(p.url.clone());
+        }
+        let max_id = spooled_pages.iter().map(|p| p.id).max().unwrap_or(0);
+        cfg.first_id = max_id + 1;
+        seeds.retain(|s| {
+            crawler::normalize_url(s)
+                .map(|u| !done_urls.contains(u.as_str()))
+                .unwrap_or(false)
+        });
+        eprintln!(
+            "Resuming: {} pages already done, {} URLs left",
+            spooled_pages.len(),
+            seeds.len()
+        );
+    }
+    if seeds.is_empty() && spooled_pages.is_empty() {
+        return Err("Enter at least one URL to crawl".into());
+    }
+
+    if cfg.render {
+        if let Err(e) = crate::render::find_browser(&cfg.browser_path) {
+            eprintln!("warning: {e}");
+        }
+    }
     if gate.baseline.as_deref() == Some(std::path::Path::new("last")) {
         if let Some(last_file) = last_crawl_file(&start_url) {
             let resolved = std::fs::read_to_string(&last_file)
@@ -401,35 +470,68 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
         "out": out.display().to_string(),
         "started": started_at,
     });
+    let mut ndjson_writer: Option<BufWriter<File>> = if format.writes_ndjson() {
+        std::fs::create_dir_all(&out)
+            .map_err(|e| format!("could not create {}: {e}", out.display()))?;
+        let spool_path = out.join("pages.ndjson");
+        let file = if resume {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&spool_path)
+        } else {
+            File::create(&spool_path)
+        }
+        .map_err(|e| format!("could not open {}: {e}", spool_path.display()))?;
+        Some(BufWriter::new(file))
+    } else {
+        None
+    };
     let started = Instant::now();
-    let handle = crawler::start(seeds, list_mode, cfg)?;
     let mut crawl = Crawl {
         start_url,
         started: started_at,
         ..Default::default()
     };
-    if !quiet {
-        eprintln!("Crawling {} …", crawl.start_url);
-    }
-    for ev in handle.rx.iter() {
-        match ev {
-            Event::Page(p) => crawl.pages.push(*p),
-            Event::Site(s) => crawl.site = *s,
-            Event::Progress {
-                crawled, queued, ..
-            } => {
-                if !quiet && crawled % 50 == 0 {
-                    eprintln!("  {crawled} crawled, {queued} queued");
+    if !seeds.is_empty() {
+        let handle = crawler::start(seeds, list_mode, cfg)?;
+        if !quiet {
+            eprintln!("Crawling {} …", crawl.start_url);
+        }
+        for ev in handle.rx.iter() {
+            match ev {
+                Event::Page(p) => {
+                    if done_urls.contains(&p.url) {
+                        continue;
+                    }
+                    if let Some(w) = ndjson_writer.as_mut() {
+                        serde_json::to_writer(&mut *w, &*p)
+                            .map_err(std::io::Error::other)
+                            .and_then(|()| w.write_all(b"\n"))
+                            .and_then(|()| w.flush())
+                            .map_err(|e| format!("could not write pages.ndjson: {e}"))?;
+                    }
+                    crawl.pages.push(*p);
                 }
-            }
-            Event::Log(m) => {
-                if !quiet {
-                    eprintln!("  note: {m}");
+                Event::Site(s) => crawl.site = *s,
+                Event::Progress {
+                    crawled, queued, ..
+                } => {
+                    if !quiet && crawled % 50 == 0 {
+                        eprintln!("  {crawled} crawled, {queued} queued");
+                    }
                 }
+                Event::Log(m) => {
+                    if !quiet {
+                        eprintln!("  note: {m}");
+                    }
+                }
+                Event::Finished => break,
             }
-            Event::Finished => break,
         }
     }
+    drop(ndjson_writer);
+    crawl.pages.extend(spooled_pages);
     crawl.finished = chrono::Local::now().to_rfc3339();
     crawl.pages.sort_by_key(|p| p.id);
     let crawl_secs = started.elapsed().as_secs_f32();
@@ -580,6 +682,11 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
             Box::new(move || report::hosts_csv_to(file("hosts.csv")?, c).map(drop)),
         ));
     }
+    let keep_export = |name: &str| match format {
+        Format::Csv | Format::Both => true,
+        Format::Ndjson => name == "crawl.shoutingtoad",
+    };
+    exports.retain(|(name, _)| keep_export(name));
     std::thread::scope(|s| {
         let running: Vec<_> = exports
             .into_iter()
@@ -697,6 +804,63 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
     std::fs::write(out.join("run.json"), run_json_bytes)
         .map_err(|e| format!("could not write run.json: {e}"))?;
     Ok(exit_code)
+}
+
+fn read_spool(path: &std::path::Path) -> Result<Vec<crate::model::Page>, String> {
+    use std::io::{BufRead, BufReader};
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+    };
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("could not stat {}: {e}", path.display()))?
+        .len();
+    let mut reader = BufReader::new(file);
+    let mut pages = Vec::new();
+    let mut buf = Vec::new();
+    let mut offset: u64 = 0;
+    let mut last_good_end: u64 = 0;
+    loop {
+        buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        offset += n as u64;
+        let line = buf.trim_ascii();
+        if line.is_empty() {
+            if offset == file_len {
+                break;
+            }
+            continue;
+        }
+        match serde_json::from_slice::<crate::model::Page>(line) {
+            Ok(page) => {
+                pages.push(page);
+                last_good_end = offset;
+            }
+            Err(e) => {
+                if offset == file_len {
+                    break;
+                }
+                return Err(format!("corrupt line in {}: {e}", path.display()));
+            }
+        }
+    }
+    drop(reader);
+    if last_good_end < file_len {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|e| format!("could not truncate {}: {e}", path.display()))?;
+        file.set_len(last_good_end)
+            .map_err(|e| format!("could not truncate {}: {e}", path.display()))?;
+    }
+    Ok(pages)
 }
 
 fn redacted_command<I, S>(args: I) -> Vec<String>
