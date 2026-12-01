@@ -237,6 +237,7 @@ struct Shared {
     crawled: AtomicUsize,
     robots: Mutex<HashMap<String, Option<Arc<Robots>>>>,
     robots_rows: Mutex<HashMap<String, RobotsRow>>,
+    tls: Mutex<HashMap<String, crate::tls::TlsCert>>,
     /// Grows when the start URL redirects to its www / non-www twin.
     internal_hosts: std::sync::RwLock<Vec<String>>,
     root_domain: String,
@@ -278,6 +279,7 @@ pub fn start(seeds: Vec<String>, list_mode: bool, cfg: Config) -> Result<Handle,
         .timeout(Duration::from_secs(cfg.timeout_secs.max(1)))
         .connect_timeout(Duration::from_secs(cfg.timeout_secs.clamp(1, 15)))
         .pool_max_idle_per_host(cfg.threads.max(1))
+        .tls_info(true)
         .build()
         .map_err(|e| format!("Could not create HTTP client: {e}"))?;
 
@@ -325,6 +327,7 @@ pub fn start(seeds: Vec<String>, list_mode: bool, cfg: Config) -> Result<Handle,
         crawled: AtomicUsize::new(0),
         robots: Mutex::new(HashMap::new()),
         robots_rows: Mutex::new(HashMap::new()),
+        tls: Mutex::new(HashMap::new()),
         internal_hosts: std::sync::RwLock::new(internal_hosts),
         root_domain,
         ai_sample: Default::default(),
@@ -493,6 +496,10 @@ fn run(sh: Arc<Shared>, seeds: Vec<Url>) {
         .collect();
     site.robots_files
         .sort_by(|a, b| a.host.cmp(&b.host).then_with(|| a.url.cmp(&b.url)));
+    site.tls = std::mem::take(&mut *sh.tls.lock().unwrap())
+        .into_values()
+        .collect();
+    site.tls.sort_by(|a, b| a.host.cmp(&b.host));
     let _ = sh.tx.send(Event::Site(Box::new(site.clone())));
     // List mode audits given URLs (often old, redirecting ones): no "site" to test bots on.
     if sh.cfg.ai_bots && !sh.list_mode && !sh.stop.load(Ordering::Relaxed) {
@@ -929,8 +936,26 @@ fn fetch_once(
             msg: describe_error(e),
         })?;
     let status = resp.status();
+    let host = host_key(url);
     if status.as_u16() != 429 {
-        sh.hosts.ok(&host_key(url));
+        sh.hosts.ok(&host);
+    }
+    if url
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+        && !host.is_empty()
+        && !sh.tls.lock().unwrap().contains_key(&host)
+    {
+        if let Some(der) = resp
+            .extensions()
+            .get::<reqwest::tls::TlsInfo>()
+            .and_then(|t| t.peer_certificate())
+        {
+            if let Some(mut cert) = crate::tls::parse_cert(der) {
+                cert.host = host.clone();
+                sh.tls.lock().unwrap().entry(host).or_insert(cert);
+            }
+        }
     }
     let headers: Vec<(String, String)> = resp
         .headers()

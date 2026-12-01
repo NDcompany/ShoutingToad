@@ -86,9 +86,10 @@ OPTIONS:
 
 OUTPUT FILES:
     crawl, list: report.html, issues.csv, issue_urls.csv, internal.csv, inlinks.csv,
-        outlinks.csv, images.csv, redirects.csv, ai_bots.csv, robots.csv, retry_pass.csv,
-        accessibility.html, accessibility.csv, crawl.shoutingtoad (open in the app)
+        outlinks.csv, images.csv, redirects.csv, ai_bots.csv, robots.csv, hosts.csv,
+        retry_pass.csv, accessibility.html, accessibility.csv, crawl.shoutingtoad (open in the app)
     robots.csv: every host's robots.txt (status, rules for our user agent, sitemaps, AI bots blocked)
+    hosts.csv: one row per host: pages tried and OK, the main error class and first error, rate limits, bot checks and the TLS certificate
     internal.csv ends with Error Class, Final URL and Final Status (empty when the final URL was never fetched or gave no response)
     compare, --baseline: comparison.html, comparison.csv (per check),
         comparison_issue_urls.csv (new and fixed URLs), url_changes.csv
@@ -433,6 +434,24 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
         exports.push((
             "robots.csv",
             Box::new(move || report::robots_csv_to(file("robots.csv")?, c).map(drop)),
+        ));
+    }
+    let write_hosts = list_mode || {
+        let mut hosts = std::collections::HashSet::new();
+        c.pages.iter().any(|p| {
+            !matches!(
+                p.source,
+                Some(crate::model::Source::Robots | crate::model::Source::Sitemap)
+            ) && {
+                let h = crate::hosts::host_key(&p.url);
+                !h.is_empty() && hosts.insert(h) && hosts.len() > 1
+            }
+        })
+    };
+    if write_hosts {
+        exports.push((
+            "hosts.csv",
+            Box::new(move || report::hosts_csv_to(file("hosts.csv")?, c).map(drop)),
         ));
     }
     std::thread::scope(|s| {

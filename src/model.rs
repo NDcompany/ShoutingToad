@@ -425,6 +425,8 @@ pub struct SiteInfo {
     pub robots: Option<RobotsInfo>,
     #[serde(default)]
     pub robots_files: Vec<RobotsRow>,
+    #[serde(default)]
+    pub tls: Vec<crate::tls::TlsCert>,
     pub sitemaps: Vec<SitemapInfo>,
     pub sitemap_urls: Vec<String>,
     /// False in list mode, where sitemaps are not looked for.

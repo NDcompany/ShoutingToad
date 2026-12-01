@@ -19,4 +19,5 @@ pub mod render;
 pub mod report;
 pub mod robots;
 pub mod rules;
+pub mod tls;
 pub mod wcag;

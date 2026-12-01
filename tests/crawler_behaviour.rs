@@ -1151,3 +1151,145 @@ fn robots_csv_records_dead_host_error_class() {
         Some(shouting_toad::net::ErrorClass::ConnectRefused)
     );
 }
+
+fn parse_csv_row(line: &str) -> Vec<String> {
+    let mut cols = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    let mut quoted = false;
+    while let Some(c) = chars.next() {
+        if quoted {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    quoted = false;
+                }
+            } else {
+                cur.push(c);
+            }
+        } else if c == '"' && cur.is_empty() {
+            quoted = true;
+        } else if c == ',' {
+            cols.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    cols.push(cur);
+    cols
+}
+
+#[test]
+fn hosts_csv_groups_errors() {
+    let srv_a = Server::start(|b, _, _| {
+        site(
+            b,
+            &[("/a", Doc::good(b, "/a", "Page A"))],
+            vec![("/b", error(404))],
+        )
+    });
+    let srv_b = Server::start(|b, _, _| site(b, &[("/c", Doc::good(b, "/c", "Page C"))], vec![]));
+    let dead_port = closed_port();
+    let dead_x = format!("http://127.0.0.1:{dead_port}/x");
+    let dead_y = format!("http://127.0.0.1:{dead_port}/y");
+
+    let c = crawl(
+        &[
+            srv_a.url("/a"),
+            srv_a.url("/b"),
+            srv_b.url("/c"),
+            dead_x.clone(),
+            dead_y,
+        ],
+        true,
+        Config {
+            threads: 1,
+            check_external: false,
+            crawl_sitemaps: false,
+            ai_bots: false,
+            retry_pass: false,
+            ..config()
+        },
+    );
+
+    let buf = shouting_toad::report::hosts_csv_to(Vec::new(), &c).unwrap();
+    let csv = String::from_utf8(buf).unwrap();
+    let mut lines = csv.lines();
+    let header = lines.next().unwrap();
+    let host_i = csv_col_index(header, "host");
+    let tried_i = csv_col_index(header, "pages_tried");
+    let ok_i = csv_col_index(header, "pages_ok");
+    let top_i = csv_col_index(header, "top_error_class");
+    let first_url_i = csv_col_index(header, "first_error_url");
+
+    let rows: Vec<Vec<String>> = lines.map(parse_csv_row).collect();
+    let dead_host = format!("127.0.0.1:{dead_port}");
+    let dead_row = rows
+        .iter()
+        .find(|r| r[host_i] == dead_host)
+        .expect("dead host row");
+    assert_eq!(dead_row[tried_i], "2");
+    assert_eq!(dead_row[ok_i], "0");
+    assert_eq!(dead_row[top_i], "connect_refused");
+    assert!(
+        dead_row[first_url_i].ends_with("/x"),
+        "expected /x, got {}",
+        dead_row[first_url_i]
+    );
+
+    let host_a = shouting_toad::hosts::host_key(&srv_a.base);
+    let row_a = rows
+        .iter()
+        .find(|r| r[host_i] == host_a)
+        .expect("host A row");
+    assert_eq!(row_a[tried_i], "2");
+    assert_eq!(row_a[ok_i], "1");
+    assert_eq!(row_a[top_i], "http");
+
+    let host_b = shouting_toad::hosts::host_key(&srv_b.base);
+    let row_b = rows
+        .iter()
+        .find(|r| r[host_i] == host_b)
+        .expect("host B row");
+    assert_eq!(row_b[tried_i], "1");
+    assert_eq!(row_b[ok_i], "1");
+    assert_eq!(row_b[top_i], "");
+}
+
+#[test]
+fn hosts_csv_records_expired_tls_error() {
+    let port = tls_server(
+        include_bytes!("fixtures/tls/expired.crt.der"),
+        include_bytes!("fixtures/tls/expired.key.der"),
+    );
+    let c = crawl(
+        &[format!("https://127.0.0.1:{port}/")],
+        true,
+        Config {
+            check_external: false,
+            crawl_sitemaps: false,
+            ai_bots: false,
+            retry_pass: false,
+            ..config()
+        },
+    );
+
+    let buf = shouting_toad::report::hosts_csv_to(Vec::new(), &c).unwrap();
+    let csv = String::from_utf8(buf).unwrap();
+    let mut lines = csv.lines();
+    let header = lines.next().unwrap();
+    let host_i = csv_col_index(header, "host");
+    let issuer_i = csv_col_index(header, "tls_issuer");
+    let tls_err_i = csv_col_index(header, "tls_error_class");
+
+    let rows: Vec<Vec<String>> = lines.map(parse_csv_row).collect();
+    let host = format!("127.0.0.1:{port}");
+    let row = rows
+        .iter()
+        .find(|r| r[host_i] == host)
+        .expect("expired TLS host row");
+    assert_eq!(row[tls_err_i], "tls_expired");
+    assert_eq!(row[issuer_i], "");
+}

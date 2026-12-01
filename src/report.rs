@@ -543,6 +543,139 @@ pub fn robots_csv_to<W: io::Write>(w: W, crawl: &Crawl) -> io::Result<W> {
     out.finish()
 }
 
+pub fn hosts_csv_to<W: io::Write>(w: W, crawl: &Crawl) -> io::Result<W> {
+    use crate::model::Source;
+    use crate::net::ErrorClass;
+    use std::collections::HashMap;
+
+    struct HostAgg<'a> {
+        host: String,
+        pages_tried: usize,
+        pages_ok: usize,
+        error_counts: Vec<(ErrorClass, usize)>,
+        first_error: Option<(&'a str, &'a str)>,
+        rate_limited: usize,
+        bot_checked: usize,
+        tls_error_class: Option<ErrorClass>,
+    }
+
+    let mut pages: Vec<&crate::model::Page> = crawl
+        .pages
+        .iter()
+        .filter(|p| !matches!(p.source, Some(Source::Robots | Source::Sitemap)))
+        .collect();
+    pages.sort_by_key(|p| p.id);
+
+    let mut by_host: HashMap<String, usize> = HashMap::new();
+    let mut rows: Vec<HostAgg<'_>> = Vec::new();
+
+    for p in pages {
+        let host = crate::hosts::host_key(&p.url);
+        if host.is_empty() {
+            continue;
+        }
+        let idx = *by_host.entry(host.clone()).or_insert_with(|| {
+            let idx = rows.len();
+            rows.push(HostAgg {
+                host,
+                pages_tried: 0,
+                pages_ok: 0,
+                error_counts: Vec::new(),
+                first_error: None,
+                rate_limited: 0,
+                bot_checked: 0,
+                tls_error_class: None,
+            });
+            idx
+        });
+        let agg = &mut rows[idx];
+        agg.pages_tried += 1;
+        if (200..=399).contains(&p.status) {
+            agg.pages_ok += 1;
+        }
+        if let Some(cls) = p.error_class {
+            if let Some((_, cnt)) = agg.error_counts.iter_mut().find(|(c, _)| *c == cls) {
+                *cnt += 1;
+            } else {
+                agg.error_counts.push((cls, 1));
+            }
+            if agg.first_error.is_none() {
+                agg.first_error = Some((&p.status_text, &p.url));
+            }
+            match cls {
+                ErrorClass::RateLimited => agg.rate_limited += 1,
+                ErrorClass::BotCheck => agg.bot_checked += 1,
+                _ => {}
+            }
+            if agg.tls_error_class.is_none() && cls.label().starts_with("tls_") {
+                agg.tls_error_class = Some(cls);
+            }
+        }
+    }
+
+    let tls_by_host: HashMap<&str, &crate::tls::TlsCert> = crawl
+        .site
+        .tls
+        .iter()
+        .map(|t| (t.host.as_str(), t))
+        .collect();
+
+    let mut out = Csv::new(
+        w,
+        &[
+            "host",
+            "pages_tried",
+            "pages_ok",
+            "top_error_class",
+            "first_error",
+            "first_error_url",
+            "rate_limited",
+            "bot_checked",
+            "tls_issuer",
+            "tls_valid_from",
+            "tls_valid_to",
+            "tls_names",
+            "tls_error_class",
+        ],
+    )?;
+
+    for agg in rows {
+        let mut top_error_class = None;
+        let mut top_count = 0usize;
+        for &(cls, cnt) in &agg.error_counts {
+            if cnt > top_count {
+                top_count = cnt;
+                top_error_class = Some(cls);
+            }
+        }
+        let top_error_class = top_error_class.map(|c| c.label()).unwrap_or("");
+        let (first_error, first_error_url) = agg.first_error.unwrap_or(("", ""));
+        let cert = tls_by_host.get(agg.host.as_str()).copied();
+        let tls_issuer = cert.map(|c| c.issuer.as_str()).unwrap_or("");
+        let tls_valid_from = cert.map(|c| c.valid_from.as_str()).unwrap_or("");
+        let tls_valid_to = cert.map(|c| c.valid_to.as_str()).unwrap_or("");
+        let tls_names = cert.map(|c| c.names.join(";")).unwrap_or_default();
+        let tls_error_class = agg.tls_error_class.map(|c| c.label()).unwrap_or("");
+
+        out.row(&[
+            &agg.host,
+            &agg.pages_tried,
+            &agg.pages_ok,
+            &top_error_class,
+            &first_error,
+            &first_error_url,
+            &agg.rate_limited,
+            &agg.bot_checked,
+            &tls_issuer,
+            &tls_valid_from,
+            &tls_valid_to,
+            &tls_names,
+            &tls_error_class,
+        ])?;
+    }
+    out.finish()
+}
+
 pub fn suggestions_csv(s: &[Suggestion]) -> String {
     let mut out = row(&cells![
         "Address",
@@ -988,5 +1121,84 @@ mod tests {
             esc("<a href=\"x\">&</a>"),
             "&lt;a href=&quot;x&quot;&gt;&amp;&lt;/a&gt;"
         );
+    }
+
+    #[test]
+    fn hosts_csv_ties_and_tls_fields() {
+        use crate::model::{Page, SiteInfo, Source};
+        use crate::net::ErrorClass;
+        use crate::tls::TlsCert;
+
+        let crawl = Crawl {
+            pages: vec![
+                Page {
+                    id: 1,
+                    url: "https://a.test/robots.txt".into(),
+                    source: Some(Source::Robots),
+                    status: 200,
+                    ..Default::default()
+                },
+                Page {
+                    id: 2,
+                    url: "https://a.test/sitemap.xml".into(),
+                    source: Some(Source::Sitemap),
+                    status: 404,
+                    error_class: Some(ErrorClass::Http),
+                    ..Default::default()
+                },
+                Page {
+                    id: 4,
+                    url: "https://a.test/bot".into(),
+                    source: Some(Source::Link),
+                    status: 403,
+                    status_text: "Blocked by a bot check: cf".into(),
+                    error_class: Some(ErrorClass::BotCheck),
+                    ..Default::default()
+                },
+                Page {
+                    id: 3,
+                    url: "https://a.test/rl".into(),
+                    source: Some(Source::Seed),
+                    status: 429,
+                    status_text: "Too Many Requests".into(),
+                    error_class: Some(ErrorClass::RateLimited),
+                    ..Default::default()
+                },
+                Page {
+                    id: 5,
+                    url: "https://b.test/ok".into(),
+                    source: Some(Source::Link),
+                    status: 301,
+                    ..Default::default()
+                },
+            ],
+            site: SiteInfo {
+                tls: vec![TlsCert {
+                    host: "a.test".into(),
+                    issuer: "Example Org, Root CA".into(),
+                    subject: "a.test".into(),
+                    valid_from: "2026-01-01T00:00:00Z".into(),
+                    valid_to: "2027-01-01T00:00:00Z".into(),
+                    names: vec!["a.test".into(), "www.a.test".into()],
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let buf = hosts_csv_to(Vec::new(), &crawl).unwrap();
+        let csv = String::from_utf8(buf).unwrap();
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 3, "{csv}");
+        assert_eq!(
+            lines[0],
+            "host,pages_tried,pages_ok,top_error_class,first_error,first_error_url,rate_limited,bot_checked,tls_issuer,tls_valid_from,tls_valid_to,tls_names,tls_error_class"
+        );
+        // Tie between rate_limited (id 3) and bot_checked (id 4): rate_limited was seen first.
+        assert_eq!(
+            lines[1],
+            "a.test,2,0,rate_limited,Too Many Requests,https://a.test/rl,1,1,\"Example Org, Root CA\",2026-01-01T00:00:00Z,2027-01-01T00:00:00Z,a.test;www.a.test,"
+        );
+        assert_eq!(lines[2], "b.test,1,1,,,,0,0,,,,,");
     }
 }
