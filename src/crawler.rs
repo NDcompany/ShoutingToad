@@ -26,6 +26,14 @@ const RESOURCE_LIMIT: usize = 25 * 1024 * 1024;
 const MAX_SITEMAPS: usize = 200;
 const MAX_REDIRECTS: u8 = 10;
 
+/// Saved crawl state written periodically and used by `--resume`.
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct Checkpoint {
+    pub seen: Vec<String>,
+    pub queue: Vec<(String, usize, Source)>,
+    pub meta: usize,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -67,6 +75,15 @@ pub struct Config {
     /// First page id assigned by [`Shared::ids`] (used when resuming).
     #[serde(skip)]
     pub first_id: usize,
+    /// File path to write periodic crawl checkpoints to; empty = off.
+    #[serde(skip)]
+    pub checkpoint: String,
+    /// Write a checkpoint every N crawled pages.
+    #[serde(skip)]
+    pub checkpoint_every: usize,
+    /// Checkpoint to resume a site crawl from.
+    #[serde(skip)]
+    pub resume_from: Option<Arc<Checkpoint>>,
 }
 
 impl Default for Config {
@@ -98,6 +115,9 @@ impl Default for Config {
             max_retry_after_secs: 300,
             retry_pass: true,
             first_id: 1,
+            checkpoint: String::new(),
+            checkpoint_every: 1000,
+            resume_from: None,
         }
     }
 }
@@ -218,6 +238,7 @@ struct Queue {
     jobs: VecDeque<Job>,
     delayed: BinaryHeap<Delayed>,
     seq: u64,
+    in_flight: Vec<(u64, String, usize, Source)>,
     seen: HashSet<String>,
     /// robots.txt and sitemap files in `seen`; they do not count against max_urls.
     meta: usize,
@@ -259,6 +280,7 @@ struct Shared {
     renderer: std::sync::OnceLock<crate::render::Pool>,
     held: Mutex<Vec<(Job, Page)>>,
     in_retry_pass: AtomicBool,
+    checkpoint_lock: Mutex<()>,
     tx: Sender<Event>,
 }
 
@@ -323,6 +345,7 @@ pub fn start(seeds: Vec<String>, list_mode: bool, cfg: Config) -> Result<Handle,
             jobs: VecDeque::new(),
             delayed: BinaryHeap::new(),
             seq: 0,
+            in_flight: Vec::new(),
             seen: HashSet::new(),
             meta: 0,
             active: 0,
@@ -342,6 +365,7 @@ pub fn start(seeds: Vec<String>, list_mode: bool, cfg: Config) -> Result<Handle,
         renderer: std::sync::OnceLock::new(),
         held: Mutex::new(Vec::new()),
         in_retry_pass: AtomicBool::new(false),
+        checkpoint_lock: Mutex::new(()),
         tx,
     });
 
@@ -412,10 +436,23 @@ fn run(sh: Arc<Shared>, seeds: Vec<Url>) {
 
     {
         let mut q = sh.queue.lock().unwrap();
-        for u in &seeds {
-            if q.seen.insert(u.to_string()) {
+        if let Some(cp) = &sh.cfg.resume_from {
+            for u in &cp.seen {
+                if !q.seen.insert(u.clone()) {
+                    q.meta = q.meta.saturating_sub(1);
+                }
+            }
+            q.meta += cp.meta;
+            for (url, depth, source) in &cp.queue {
                 q.jobs
-                    .push_back(Job::new(u.to_string(), 0, Source::Seed, String::new()));
+                    .push_back(Job::new(url.clone(), *depth, *source, String::new()));
+            }
+        } else {
+            for u in &seeds {
+                if q.seen.insert(u.to_string()) {
+                    q.jobs
+                        .push_back(Job::new(u.to_string(), 0, Source::Seed, String::new()));
+                }
             }
         }
     }
@@ -513,7 +550,46 @@ fn run(sh: Arc<Shared>, seeds: Vec<Url>) {
     if sh.cfg.ai_bots && !sh.list_mode && !sh.stop.load(Ordering::Relaxed) {
         ai_phase(&sh, site, &seeds[0]);
     }
+    if !sh.cfg.checkpoint.is_empty() {
+        write_checkpoint(&sh);
+    }
     let _ = sh.tx.send(Event::Finished);
+}
+
+fn write_checkpoint(sh: &Shared) {
+    let path = sh.cfg.checkpoint.trim();
+    if path.is_empty() {
+        return;
+    }
+    let _guard = sh.checkpoint_lock.lock().unwrap();
+    let cp = {
+        let q = sh.queue.lock().unwrap();
+        let mut queue = Vec::with_capacity(q.jobs.len() + q.delayed.len() + q.in_flight.len());
+        for (_, url, depth, source) in &q.in_flight {
+            queue.push((url.clone(), *depth, *source));
+        }
+        for j in &q.jobs {
+            queue.push((j.url.clone(), j.depth, j.source));
+        }
+        for d in &q.delayed {
+            queue.push((d.job.url.clone(), d.job.depth, d.job.source));
+        }
+        Checkpoint {
+            seen: q.seen.iter().cloned().collect(),
+            queue,
+            meta: q.meta,
+        }
+    };
+    let tmp = format!("{path}.tmp");
+    let res = serde_json::to_vec(&cp)
+        .map_err(std::io::Error::other)
+        .and_then(|bytes| std::fs::write(&tmp, bytes))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(e) = res {
+        let _ = sh.tx.send(Event::Log(format!(
+            "Could not write checkpoint {path}: {e}"
+        )));
+    }
 }
 
 /// Test what AI crawlers can fetch on the start page and the most-linked indexable pages, then
@@ -692,8 +768,12 @@ fn worker(sh: Arc<Shared>) {
                         q.delayed.push(Delayed { at: t, seq, job: j });
                         continue;
                     }
+                    let flight_id = q.seq;
+                    q.seq += 1;
+                    q.in_flight
+                        .push((flight_id, j.url.clone(), j.depth, j.source));
                     q.active += 1;
-                    break Some(j);
+                    break Some((flight_id, j));
                 }
                 if q.delayed.is_empty() && q.active == 0 {
                     break None;
@@ -710,7 +790,7 @@ fn worker(sh: Arc<Shared>) {
                 q = sh.cv.wait_timeout(q, wait).unwrap().0;
             }
         };
-        let Some(job) = job else {
+        let Some((flight_id, job)) = job else {
             sh.cv.notify_all();
             return;
         };
@@ -749,6 +829,7 @@ fn worker(sh: Arc<Shared>) {
                 retry.first_error_class = first_class;
                 let (queued, active) = {
                     let mut q = sh.queue.lock().unwrap();
+                    q.in_flight.retain(|(id, ..)| *id != flight_id);
                     let seq = q.seq;
                     q.seq += 1;
                     q.delayed.push(Delayed {
@@ -779,6 +860,7 @@ fn worker(sh: Arc<Shared>) {
                 sh.held.lock().unwrap().push((held_job, page));
                 let (queued, active) = {
                     let mut q = sh.queue.lock().unwrap();
+                    q.in_flight.retain(|(id, ..)| *id != flight_id);
                     q.active -= 1;
                     (q.jobs.len() + q.delayed.len(), q.active)
                 };
@@ -790,6 +872,14 @@ fn worker(sh: Arc<Shared>) {
                 });
                 continue;
             }
+        }
+        if sh.stop.load(Ordering::Relaxed) && page.error.as_deref() == Some("Stopped") {
+            let mut q = sh.queue.lock().unwrap();
+            q.in_flight.retain(|(id, ..)| *id != flight_id);
+            q.jobs.push_front(job);
+            q.active -= 1;
+            sh.cv.notify_all();
+            return;
         }
         finalize_retries(&mut page, &job);
         if sh.cfg.ai_bots {
@@ -806,16 +896,23 @@ fn worker(sh: Arc<Shared>) {
                     q.jobs.push_back(d);
                 }
             }
+            q.in_flight.retain(|(id, ..)| *id != flight_id);
             q.active -= 1;
+            let _ = sh.tx.send(Event::Page(Box::new(page)));
             (q.jobs.len() + q.delayed.len(), q.active)
         };
         sh.cv.notify_all();
-        let _ = sh.tx.send(Event::Page(Box::new(page)));
         let _ = sh.tx.send(Event::Progress {
             crawled,
             queued,
             active,
         });
+        if !sh.cfg.checkpoint.is_empty()
+            && crawled.is_multiple_of(sh.cfg.checkpoint_every.max(1))
+            && !sh.stop.load(Ordering::Relaxed)
+        {
+            write_checkpoint(&sh);
+        }
     }
 }
 

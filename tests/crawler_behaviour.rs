@@ -1293,3 +1293,125 @@ fn hosts_csv_records_expired_tls_error() {
     assert_eq!(row[tls_err_i], "tls_expired");
     assert_eq!(row[issuer_i], "");
 }
+
+#[test]
+fn checkpoint_round_trip() {
+    use shouting_toad::crawler::{Checkpoint, Event};
+    use std::collections::HashSet;
+    use std::sync::{atomic::Ordering, Arc};
+
+    let srv = Server::start(|b, _, _| {
+        let mut pages = Vec::new();
+        for i in 0..30usize {
+            let path = if i == 0 {
+                "/".to_string()
+            } else {
+                format!("/p{i}")
+            };
+            let mut links = Vec::new();
+            for child in [2 * i + 1, 2 * i + 2] {
+                if child < 30 {
+                    links.push(format!("/p{child}"));
+                }
+            }
+            let refs: Vec<&str> = links.iter().map(String::as_str).collect();
+            let doc = linking(b, &path, &refs);
+            pages.push((path, doc));
+        }
+        let mut s: Site = pages.into_iter().map(|(p, d)| (p, d.route())).collect();
+        s.insert(
+            "/robots.txt".into(),
+            Route::new(200, "text/plain", "User-agent: *\nAllow: /\n"),
+        );
+        s
+    });
+
+    let cp_path = std::env::temp_dir().join(format!("st-cp-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&cp_path);
+
+    let cfg1 = Config {
+        threads: 2,
+        delay_ms: 10,
+        checkpoint: cp_path.display().to_string(),
+        checkpoint_every: 5,
+        check_external: false,
+        check_resources: false,
+        crawl_sitemaps: false,
+        ai_bots: false,
+        ..config()
+    };
+    let handle = shouting_toad::crawler::start(vec![srv.url("/")], false, cfg1).unwrap();
+    let mut run1_pages = Vec::new();
+    for ev in handle.rx.iter() {
+        match ev {
+            Event::Page(p) => {
+                run1_pages.push(*p);
+                let crawled = run1_pages
+                    .iter()
+                    .filter(|p| p.source != Some(Source::Robots))
+                    .count();
+                if crawled >= 12 {
+                    handle.stop.store(true, Ordering::Relaxed);
+                }
+            }
+            Event::Finished => break,
+            _ => {}
+        }
+    }
+
+    assert!(cp_path.is_file(), "checkpoint.json should exist");
+    let raw = std::fs::read_to_string(&cp_path).unwrap();
+    let cp: Checkpoint = serde_json::from_str(&raw).expect("checkpoint.json should parse");
+    assert!(
+        cp.seen.len() > run1_pages.len(),
+        "seen ({}) should exceed pages received ({})",
+        cp.seen.len(),
+        run1_pages.len()
+    );
+    assert!(!cp.queue.is_empty(), "checkpoint queue should not be empty");
+
+    let reqs_so_far = || -> usize {
+        srv.requests_to("/")
+            + (1..30usize)
+                .map(|i| srv.requests_to(&format!("/p{i}")))
+                .sum::<usize>()
+    };
+    let reqs_run1 = reqs_so_far();
+
+    let cfg2 = Config {
+        threads: 4,
+        delay_ms: 0,
+        resume_from: Some(Arc::new(cp)),
+        check_external: false,
+        check_resources: false,
+        crawl_sitemaps: false,
+        ai_bots: false,
+        ..config()
+    };
+    let c2 = crawl(&[srv.url("/")], false, cfg2);
+    let run2_reqs = reqs_so_far() - reqs_run1;
+    let run2_non_robots = c2
+        .pages
+        .iter()
+        .filter(|p| p.source != Some(Source::Robots))
+        .count();
+    assert!(
+        run2_reqs < 30 && run2_non_robots < 30,
+        "second run fetched too many pages (reqs={run2_reqs}, pages={run2_non_robots})"
+    );
+
+    let union_urls: HashSet<String> = run1_pages
+        .iter()
+        .chain(&c2.pages)
+        .map(|p| p.url.clone())
+        .collect();
+    assert!(union_urls.contains(&srv.url("/")));
+    for i in 1..30usize {
+        assert!(
+            union_urls.contains(&srv.url(&format!("/p{i}"))),
+            "missing /p{i} from union of both runs"
+        );
+    }
+
+    let _ = std::fs::remove_file(&cp_path);
+}

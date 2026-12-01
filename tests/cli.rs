@@ -677,3 +677,137 @@ fn resume_skips_done_urls() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn resume_crawl_cli() {
+    use shouting_toad::crawler::Checkpoint;
+    use std::collections::HashSet;
+
+    let srv = Server::start(|b, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/robots.txt".into(),
+            Route::new(200, "text/plain", "User-agent: *\nAllow: /\n"),
+        );
+        for i in 0..30usize {
+            let path = if i == 0 {
+                "/".to_string()
+            } else {
+                format!("/p{i}")
+            };
+            let mut nav = String::from("<nav>");
+            for child in [2 * i + 1, 2 * i + 2] {
+                if child < 30 {
+                    nav.push_str(&format!(r#"<a href="/p{child}">Page {child}</a> "#));
+                }
+            }
+            nav.push_str("</nav>");
+            s.insert(
+                path.clone(),
+                Doc::good(b, &path, &format!("Page {i}"))
+                    .drop("<nav")
+                    .body(&nav)
+                    .route(),
+            );
+        }
+        s
+    });
+
+    let dir = out_dir("resume_crawl");
+    let empty_dir = dir.join("empty");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    let url = srv.url("/");
+
+    let (code, _, stderr) = run(&[
+        "crawl",
+        &url,
+        "--resume",
+        "--out",
+        empty_dir.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("nothing to resume in") && stderr.contains("no checkpoint.json"),
+        "{stderr}"
+    );
+
+    let out = dir.join("out");
+    let (code, stdout, stderr) = run(&[
+        "crawl",
+        &url,
+        "--format",
+        "ndjson",
+        "--out",
+        out.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(out.join("checkpoint.json").is_file());
+    assert!(out.join("pages.ndjson").is_file());
+
+    let (code, stdout, stderr) = run(&[
+        "crawl",
+        &url,
+        "--resume",
+        "--out",
+        out.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+
+    let crawl = Crawl::load(&out.join("crawl.shoutingtoad")).unwrap();
+    let mut seen_urls = HashSet::new();
+    for p in &crawl.pages {
+        assert!(
+            seen_urls.insert(p.url.clone()),
+            "duplicate URL in crawl.shoutingtoad: {}",
+            p.url
+        );
+    }
+    assert!(seen_urls.contains(&srv.url("/")));
+    for i in 1..30usize {
+        assert!(
+            seen_urls.contains(&srv.url(&format!("/p{i}"))),
+            "missing /p{i}"
+        );
+    }
+
+    // Re-queue an already-spooled URL in checkpoint.json and add a torn trailing line to pages.ndjson:
+    // the torn line is dropped and the spooled copy wins over the re-crawled copy.
+    let orig_p1_id = crawl
+        .pages
+        .iter()
+        .find(|p| p.url == srv.url("/p1"))
+        .unwrap()
+        .id;
+    let cp_path = out.join("checkpoint.json");
+    let mut cp: Checkpoint =
+        serde_json::from_str(&std::fs::read_to_string(&cp_path).unwrap()).unwrap();
+    cp.queue.push((srv.url("/p1"), 1, Source::Link));
+    std::fs::write(&cp_path, serde_json::to_vec(&cp).unwrap()).unwrap();
+    let spool_path = out.join("pages.ndjson");
+    let mut spool = std::fs::read_to_string(&spool_path).unwrap();
+    spool.push_str("{\"id\":");
+    std::fs::write(&spool_path, spool).unwrap();
+
+    let (code, stdout, stderr) = run(&[
+        "crawl",
+        &url,
+        "--resume",
+        "--out",
+        out.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let crawl2 = Crawl::load(&out.join("crawl.shoutingtoad")).unwrap();
+    let p1_matches: Vec<&Page> = crawl2
+        .pages
+        .iter()
+        .filter(|p| p.url == srv.url("/p1"))
+        .collect();
+    assert_eq!(p1_matches.len(), 1);
+    assert_eq!(p1_matches[0].id, orig_p1_id, "spooled copy must win");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

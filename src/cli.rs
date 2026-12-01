@@ -89,7 +89,7 @@ const OPT_CRAWL_TAIL: &str =
     --rules <PATH>          Add the checks in a rule pack file, or in every .toml pack
                             in a folder (repeatable; see docs/rule-packs.md)
     --format <csv|ndjson|both>  csv (default) writes the CSV and HTML reports; ndjson writes pages.ndjson, one JSON object per URL (see docs/ndjson.md); both writes all
-    --resume                Continue a list run that stopped, in the same --out folder: URLs already in pages.ndjson are skipped
+    --resume                Continue a run that stopped, in the same --out folder: list mode skips URLs already in pages.ndjson; a site crawl continues from checkpoint.json
     --quiet                 Only print the summary";
 const OPT_COMPARE: &str =
     "    --fail-on-new <LEVEL>   Exit with code 2 if any new Issue of this priority or higher
@@ -326,9 +326,13 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
     }
     gate.check()?;
     if resume && !list_mode {
-        return Err("--resume is only allowed with `list`".into());
-    }
-    if resume && !out.is_dir() {
+        if !out.join("checkpoint.json").is_file() {
+            return Err(format!(
+                "nothing to resume in {}: no checkpoint.json",
+                out.display()
+            ));
+        }
+    } else if resume && !out.is_dir() {
         return Err(format!(
             "--resume needs an existing --out folder ({})",
             out.display()
@@ -342,6 +346,9 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
         (true, None) => Format::Ndjson,
         (false, f) => f.unwrap_or(Format::Csv),
     };
+    if !list_mode && format.writes_ndjson() {
+        cfg.checkpoint = out.join("checkpoint.json").display().to_string();
+    }
     if !rule_paths.is_empty() {
         let (packs, problems) = rules::load_paths(&rule_paths);
         if !problems.is_empty() {
@@ -400,21 +407,34 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
     let mut spooled_pages = Vec::new();
     let mut done_urls = std::collections::HashSet::new();
     if resume {
+        if !list_mode {
+            let cp_path = out.join("checkpoint.json");
+            let raw = std::fs::read_to_string(&cp_path)
+                .map_err(|e| format!("could not read {}: {e}", cp_path.display()))?;
+            let cp: crawler::Checkpoint = serde_json::from_str(&raw)
+                .map_err(|e| format!("could not parse {}: {e}", cp_path.display()))?;
+            cfg.resume_from = Some(std::sync::Arc::new(cp));
+        }
         spooled_pages = read_spool(&out.join("pages.ndjson"))?;
         for p in &spooled_pages {
             done_urls.insert(p.url.clone());
         }
         let max_id = spooled_pages.iter().map(|p| p.id).max().unwrap_or(0);
         cfg.first_id = max_id + 1;
-        seeds.retain(|s| {
-            crawler::normalize_url(s)
-                .map(|u| !done_urls.contains(u.as_str()))
-                .unwrap_or(false)
-        });
+        let left = if list_mode {
+            seeds.retain(|s| {
+                crawler::normalize_url(s)
+                    .map(|u| !done_urls.contains(u.as_str()))
+                    .unwrap_or(false)
+            });
+            seeds.len()
+        } else {
+            cfg.resume_from.as_ref().map_or(0, |cp| cp.queue.len())
+        };
         eprintln!(
             "Resuming: {} pages already done, {} URLs left",
             spooled_pages.len(),
-            seeds.len()
+            left
         );
     }
     if seeds.is_empty() && spooled_pages.is_empty() {
@@ -531,7 +551,19 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
         }
     }
     drop(ndjson_writer);
-    crawl.pages.extend(spooled_pages);
+    if resume {
+        let mut seen_urls =
+            std::collections::HashSet::with_capacity(spooled_pages.len() + crawl.pages.len());
+        let mut merged = Vec::with_capacity(spooled_pages.len() + crawl.pages.len());
+        for p in spooled_pages.into_iter().chain(crawl.pages) {
+            if seen_urls.insert(p.url.clone()) {
+                merged.push(p);
+            }
+        }
+        crawl.pages = merged;
+    } else {
+        crawl.pages.extend(spooled_pages);
+    }
     crawl.finished = chrono::Local::now().to_rfc3339();
     crawl.pages.sort_by_key(|p| p.id);
     let crawl_secs = started.elapsed().as_secs_f32();
