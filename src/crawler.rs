@@ -45,6 +45,8 @@ pub struct Config {
     pub exclude: String,
     pub custom_search: String,
     pub custom_extract: String,
+    /// Matches kept per page for `--extract`.
+    pub extract_max: usize,
     /// Folder to keep each fetched HTML page in, gzip-compressed (see [`crate::htmlstore`]); empty = off.
     #[serde(skip)]
     pub save_html: String,
@@ -83,6 +85,7 @@ impl Default for Config {
             exclude: String::new(),
             custom_search: String::new(),
             custom_extract: String::new(),
+            extract_max: crate::htmlstore::MAX_MATCHES,
             save_html: String::new(),
             save_html_max_kb: 5 * 1024,
             ai_bots: true,
@@ -1579,7 +1582,7 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
         page.custom_search_hits = re.find_iter(&text).count();
     }
     if let Some(re) = &sh.custom_extract {
-        page.custom_extract = crate::htmlstore::extract(re, &text);
+        page.custom_extract = crate::htmlstore::extract(re, &text, sh.cfg.extract_max);
     }
     let probes = sh.rules.as_ref().map_or(&[][..], |a| &a.probes[..]);
     let data = parse_html_probed(&text, &url, probes);

@@ -352,3 +352,116 @@ fn baseline_last() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn every_subcommand_accepts_help() {
+    let dir = out_dir("subcommand_help");
+    std::fs::create_dir_all(&dir).unwrap();
+    for cmd in [
+        "crawl",
+        "list",
+        "compare",
+        "migrate",
+        "validate-redirects",
+        "reextract",
+        "checks",
+        "rules",
+    ] {
+        for flag in ["--help", "-h"] {
+            for args in [vec![cmd, flag], vec![cmd, "extra", flag]] {
+                let o = Command::new(env!("CARGO_BIN_EXE_shouting-toad"))
+                    .current_dir(&dir)
+                    .args(&args)
+                    .output()
+                    .expect("binary runs");
+                let stdout = String::from_utf8_lossy(&o.stdout);
+                let stderr = String::from_utf8_lossy(&o.stderr);
+                assert_eq!(
+                    o.status.code(),
+                    Some(0),
+                    "{args:?} failed:\nstdout: {stdout}\nstderr: {stderr}"
+                );
+                assert!(
+                    stdout.contains(cmd),
+                    "{args:?} output missing '{cmd}':\n{stdout}"
+                );
+                assert_eq!(
+                    std::fs::read_dir(&dir).unwrap().count(),
+                    0,
+                    "{args:?} created files in cwd"
+                );
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn extract_max_caps_matches() {
+    let body: String = (0..80).map(|i| format!("<span>x{i}</span> ")).collect();
+    let srv = Server::start(move |b, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/".into(),
+            Doc::good(b, "/", "Extract test").body(&body).route(),
+        );
+        s
+    });
+    let dir = out_dir("extract_max");
+    std::fs::create_dir_all(&dir).unwrap();
+    let list = dir.join("urls.txt");
+    std::fs::write(&list, format!("{}\n", srv.url("/"))).unwrap();
+
+    let extract_cell = |out: &std::path::Path, extra: &[&str]| -> Vec<String> {
+        let mut args = vec![
+            "list",
+            list.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--extract",
+            r"(x\d+)",
+            "--quiet",
+        ];
+        args.extend_from_slice(extra);
+        let (code, stdout, stderr) = run(&args);
+        assert_eq!(code, 0, "{stdout}\n{stderr}");
+        let csv = std::fs::read_to_string(out.join("internal.csv")).unwrap();
+        let mut lines = csv.lines();
+        let header: Vec<&str> = lines.next().unwrap().split(',').collect();
+        let col = header
+            .iter()
+            .position(|&h| h == "Custom Extraction")
+            .expect("Custom Extraction column");
+        let target_url = srv.url("/");
+        let line = lines
+            .find(|l| l.starts_with(&format!("{target_url},")))
+            .expect("target page row in internal.csv");
+        let (mut cells, mut cur, mut quoted) = (Vec::new(), String::new(), false);
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            match (c, quoted) {
+                ('"', true) if chars.peek() == Some(&'"') => {
+                    cur.push('"');
+                    chars.next();
+                }
+                ('"', _) => quoted = !quoted,
+                (',', false) => cells.push(std::mem::take(&mut cur)),
+                _ => cur.push(c),
+            }
+        }
+        cells.push(cur);
+        cells[col].split(" | ").map(str::to_string).collect()
+    };
+
+    let default_vals = extract_cell(&dir.join("default"), &[]);
+    assert_eq!(default_vals.len(), 50);
+    assert_eq!(default_vals[0], "x0");
+    assert_eq!(default_vals[49], "x49");
+
+    let custom_vals = extract_cell(&dir.join("max70"), &["--extract-max", "70"]);
+    assert_eq!(custom_vals.len(), 70);
+    assert_eq!(custom_vals[0], "x0");
+    assert_eq!(custom_vals[69], "x69");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

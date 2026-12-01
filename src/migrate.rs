@@ -1046,6 +1046,7 @@ fn takes_value(opt: &str) -> bool {
             | "--rules"
             | "--search"
             | "--extract"
+            | "--extract-max"
             | "--save-html"
             | "--save-html-max-kb"
             | "--max-retry-after"

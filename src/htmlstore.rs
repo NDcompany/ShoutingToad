@@ -23,11 +23,11 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// Each match of `re` (its first group, if any), trimmed, up to [`MAX_MATCHES`].
-pub fn extract(re: &Regex, text: &str) -> Vec<String> {
+/// Each match of `re` (its first group, if any), trimmed, up to `max`.
+pub fn extract(re: &Regex, text: &str, max: usize) -> Vec<String> {
     re.captures_iter(text)
         .filter_map(|c| c.get(1).or(c.get(0)).map(|m| m.as_str().trim().to_string()))
-        .take(MAX_MATCHES)
+        .take(max)
         .collect()
 }
 
@@ -108,9 +108,10 @@ pub fn load(dir: &Path, file: &str) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// `shouting-toad reextract <DIR> --extract <REGEX> [--search <REGEX>] --out <FILE.csv>`
+/// `shouting-toad reextract <DIR> --extract <REGEX> [--search <REGEX>] [--extract-max <N>] --out <FILE.csv>`
 pub fn reextract_cli(args: &[String]) -> Result<i32, String> {
-    let (mut dir, mut out, mut extract_re, mut search_re) = (None, None, None, None);
+    let (mut dir, mut out, mut extract_re, mut search_re, mut extract_max) =
+        (None, None, None, None, MAX_MATCHES);
     let mut it = args[1..].iter();
     while let Some(a) = it.next() {
         let mut val = |name: &str| {
@@ -122,6 +123,11 @@ pub fn reextract_cli(args: &[String]) -> Result<i32, String> {
             "--out" => out = Some(PathBuf::from(val("--out")?)),
             "--extract" => extract_re = Some(val("--extract")?),
             "--search" => search_re = Some(val("--search")?),
+            "--extract-max" => {
+                extract_max = val("--extract-max")?
+                    .parse::<usize>()
+                    .map_err(|_| "--extract-max must be a number".to_string())?;
+            }
             s if s.starts_with("--") => return Err(format!("unknown option '{s}' for reextract")),
             s if dir.is_none() => dir = Some(PathBuf::from(s)),
             s => return Err(format!("unexpected argument '{s}'")),
@@ -169,7 +175,7 @@ pub fn reextract_cli(args: &[String]) -> Result<i32, String> {
             .unwrap_or_default();
         let found = extract_re
             .as_ref()
-            .map(|re| extract(re, &text))
+            .map(|re| extract(re, &text, extract_max))
             .unwrap_or_default();
         Ok(crate::report::csv_row(&[
             &r[0],

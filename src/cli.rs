@@ -12,44 +12,51 @@ use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
-const HELP: &str =
-    "ShoutingToad SEO Spider: crawls a website and audits it for over 300 SEO and UX issues.
+const HEADER: &str =
+    "ShoutingToad SEO Spider: crawls a website and audits it for over 300 SEO and UX issues.";
 
-USAGE:
-    shouting-toad                         Open the desktop app
-    shouting-toad crawl <URL> [OPTIONS]   Crawl a site and write reports
-    shouting-toad list <FILE> [OPTIONS]   Audit only the URLs in FILE (one per line)
-    shouting-toad compare <BEFORE> <AFTER> [--out DIR]
-                                          Compare two saved crawls (.shoutingtoad)
-    shouting-toad migrate <OLD> <NEW> [--out DIR]
+const USAGE_DESKTOP: &str = "    shouting-toad                         Open the desktop app";
+const USAGE_CRAWL: &str =
+    "    shouting-toad crawl <URL> [OPTIONS]   Crawl a site and write reports";
+const USAGE_LIST: &str =
+    "    shouting-toad list <FILE> [OPTIONS]   Audit only the URLs in FILE (one per line)";
+const USAGE_COMPARE: &str = "    shouting-toad compare <BEFORE> <AFTER> [--out DIR]
+                                          Compare two saved crawls (.shoutingtoad)";
+const USAGE_MIGRATE: &str = "    shouting-toad migrate <OLD> <NEW> [--out DIR]
                                           Propose a redirect map from an old site's
-                                          crawl to the new site's crawl
-    shouting-toad validate-redirects <MAP.csv> [--out DIR] [--crawl FILE] [OPTIONS]
+                                          crawl to the new site's crawl";
+const USAGE_VALIDATE: &str =
+    "    shouting-toad validate-redirects <MAP.csv> [--out DIR] [--crawl FILE] [OPTIONS]
                                           Check that every old URL in MAP (old,new)
                                           301-redirects straight to its new URL;
-                                          crawls the old URLs unless --crawl is given
-    shouting-toad reextract <DIR> --extract <REGEX> [--search <REGEX>] --out <FILE.csv>
+                                          crawls the old URLs unless --crawl is given";
+const USAGE_REEXTRACT: &str =
+    "    shouting-toad reextract <DIR> --extract <REGEX> [--search <REGEX>] [--extract-max <N>] --out <FILE.csv>
                                           Re-run --extract and --search over the pages a
-                                          crawl kept with --save-html, offline
-    shouting-toad checks                  Print every check as CSV
-    shouting-toad rules validate <PATH>…  Check rule pack files (or folders of them)
-    shouting-toad rules list <PATH>…      List the rules in rule packs
-    shouting-toad --version | --help
+                                          crawl kept with --save-html, offline";
+const USAGE_CHECKS: &str = "    shouting-toad checks                  Print every check as CSV";
+const USAGE_RULES: &str =
+    "    shouting-toad rules validate <PATH>…  Check rule pack files (or folders of them)
+    shouting-toad rules list <PATH>…      List the rules in rule packs";
+const USAGE_META: &str = "    shouting-toad --version | --help";
 
-OPTIONS:
-    --out <DIR>             Output folder (default: shoutingtoad-report)
-    --max-urls <N>          Stop after discovering N URLs (default 100000)
+const OPT_OUT: &str = "    --out <DIR>             Output folder (default: shoutingtoad-report)";
+const OPT_SEARCH_EXTRACT: &str =
+    "    --search <REGEX>        Count matches of REGEX in each page's HTML source
+    --extract <REGEX>       Save each match of REGEX (its first group, if any) from
+                            each page's HTML source, up to 50 a page
+    --extract-max <N>       Keep up to N --extract matches a page (default 50)";
+const OPT_CRAWL_BODY: &str =
+    "    --max-urls <N>          Stop after discovering N URLs (default 100000)
     --max-depth <N>         Maximum link depth (default 10)
     --threads <N>           Concurrent requests (default 6)
     --delay <MS>            Minimum delay between requests to the same host, in milliseconds
     --timeout <SECS>        Request timeout (default 20)
     --user-agent <UA>       Custom user agent
     --include <REGEX>       Only crawl internal URLs matching REGEX
-    --exclude <REGEX>       Skip internal URLs matching REGEX
-    --search <REGEX>        Count matches of REGEX in each page's HTML source
-    --extract <REGEX>       Save each match of REGEX (its first group, if any) from
-                            each page's HTML source, up to 50 a page
-    --save-html <DIR>       Keep each fetched HTML page (raw, gzip) in DIR, one file per
+    --exclude <REGEX>       Skip internal URLs matching REGEX";
+const OPT_CRAWL_TAIL: &str =
+    "    --save-html <DIR>       Keep each fetched HTML page (raw, gzip) in DIR, one file per
                             page, listed in DIR/index.csv; reuse with `reextract`
     --save-html-max-kb <N>  Do not keep pages larger than N KB (default 5120)
     --subdomains            Treat subdomains as internal
@@ -81,32 +88,84 @@ OPTIONS:
     --badge <FILE>          Write an SEO health score badge (SVG)
     --rules <PATH>          Add the checks in a rule pack file, or in every .toml pack
                             in a folder (repeatable; see docs/rule-packs.md)
-    --quiet                 Only print the summary
+    --quiet                 Only print the summary";
+const OPT_COMPARE: &str =
+    "    --fail-on-new <LEVEL>   Exit with code 2 if any new Issue of this priority or higher
+                            is found: high, medium or low
+    --summary-md <FILE>     Write a Markdown summary (PR comment, $GITHUB_STEP_SUMMARY)
+    --badge <FILE>          Write an SEO health score badge (SVG)";
+const OPT_COMPARE_NOTE: &str = "    compare also takes --fail-on-new, --summary-md and --badge.";
+const OPT_VALIDATE_CRAWL: &str =
+    "    --crawl <FILE>          Use a saved crawl (.shoutingtoad) instead of crawling";
 
-    compare also takes --fail-on-new, --summary-md and --badge.
-
-OUTPUT FILES:
-    crawl, list: report.html, issues.csv, issue_urls.csv, internal.csv, inlinks.csv,
+const OUT_CRAWL: &str =
+    "    crawl, list: report.html, issues.csv, issue_urls.csv, internal.csv, inlinks.csv,
         outlinks.csv, images.csv, redirects.csv, ai_bots.csv, robots.csv, hosts.csv,
         retry_pass.csv, accessibility.html, accessibility.csv, crawl.shoutingtoad (open in the app)
     robots.csv: every host's robots.txt (status, rules for our user agent, sitemaps, AI bots blocked)
     hosts.csv: one row per host: pages tried and OK, the main error class and first error, rate limits, bot checks and the TLS certificate
     run.json: the version, the command, every setting, timings and error class counts
     internal.csv ends with Error Class, Final URL and Final Status (empty when the final URL was never fetched or gave no response)
-    compare, --baseline: comparison.html, comparison.csv (per check),
-        comparison_issue_urls.csv (new and fixed URLs), url_changes.csv
-    migrate: redirect_map.csv (old,new,confidence,reason), redirects.htaccess,
-        redirects.nginx.conf, _redirects (Netlify), cloudflare_bulk_redirects.csv
-    validate-redirects: redirect_validation.csv
     --save-html: DIR/index.csv (url,final_url,status,content_type,fetched_at,bytes,
-        sha256,file) and DIR/ab/<sha256 of final_url>.html.gz
-    reextract: one row per page (url,final_url,status,fetched_at,search_hits,
-        extract_count,extract)
+        sha256,file) and DIR/ab/<sha256 of final_url>.html.gz";
+const OUT_COMPARE: &str = "    compare, --baseline: comparison.html, comparison.csv (per check),
+        comparison_issue_urls.csv (new and fixed URLs), url_changes.csv";
+const OUT_MIGRATE: &str =
+    "    migrate: redirect_map.csv (old,new,confidence,reason), redirects.htaccess,
+        redirects.nginx.conf, _redirects (Netlify), cloudflare_bulk_redirects.csv";
+const OUT_VALIDATE: &str = "    validate-redirects: redirect_validation.csv";
+const OUT_REEXTRACT: &str =
+    "    reextract: one row per page (url,final_url,status,fetched_at,search_hits,
+        extract_count,extract)";
 
-EXIT CODES:
+const EXIT_CODES: &str = "EXIT CODES:
     0 success, 1 error, 2 --fail-on / --fail-on-new threshold reached, or
     validate-redirects found a wrong redirect,
     3 too many local network or DNS failures (--max-local-errors)";
+
+const EXAMPLES: &str = "EXAMPLES:
+    Count pages that load Google Tag Manager:
+        shouting-toad list urls.txt --search \"googletagmanager\\.com/gtm\\.js\"
+    Save every GTM container ID on each page:
+        shouting-toad list urls.txt --extract \"(GTM-[A-Z0-9]{4,9})\"
+    Keep the pages and extract again later without crawling:
+        shouting-toad list urls.txt --save-html pages/
+        shouting-toad reextract pages/ --extract \"(G-[A-Z0-9]{6,12})\" --out ga4.csv
+    Polite list run over many sites, with the report files you need:
+        shouting-toad list urls.txt --threads 16 --delay 1000 --no-external --no-resources";
+
+fn crawl_options() -> String {
+    format!("{OPT_OUT}\n{OPT_CRAWL_BODY}\n{OPT_SEARCH_EXTRACT}\n{OPT_CRAWL_TAIL}")
+}
+
+fn help_text(cmd: Option<&str>) -> String {
+    let opts = crawl_options();
+    match cmd {
+        Some("crawl") => format!(
+            "USAGE:\n{USAGE_CRAWL}\n\nOPTIONS:\n{opts}\n\nOUTPUT FILES:\n{OUT_CRAWL}\n{OUT_COMPARE}\n\n{EXIT_CODES}\n\n{EXAMPLES}"
+        ),
+        Some("list") => format!(
+            "USAGE:\n{USAGE_LIST}\n\nOPTIONS:\n{opts}\n\nOUTPUT FILES:\n{OUT_CRAWL}\n{OUT_COMPARE}\n\n{EXIT_CODES}\n\n{EXAMPLES}"
+        ),
+        Some("compare") => format!(
+            "USAGE:\n{USAGE_COMPARE}\n\nOPTIONS:\n{OPT_OUT}\n{OPT_COMPARE}\n\nOUTPUT FILES:\n{OUT_COMPARE}\n\n{EXIT_CODES}"
+        ),
+        Some("migrate") => format!(
+            "USAGE:\n{USAGE_MIGRATE}\n\nOPTIONS:\n{OPT_OUT}\n\nOUTPUT FILES:\n{OUT_MIGRATE}\n\n{EXIT_CODES}"
+        ),
+        Some("validate-redirects") => format!(
+            "USAGE:\n{USAGE_VALIDATE}\n\nOPTIONS:\n{OPT_OUT}\n{OPT_VALIDATE_CRAWL}\n{OPT_CRAWL_BODY}\n{OPT_SEARCH_EXTRACT}\n{OPT_CRAWL_TAIL}\n\nOUTPUT FILES:\n{OUT_VALIDATE}\n\n{EXIT_CODES}"
+        ),
+        Some("reextract") => format!(
+            "USAGE:\n{USAGE_REEXTRACT}\n\nOPTIONS:\n{OPT_OUT}\n{OPT_SEARCH_EXTRACT}\n\nOUTPUT FILES:\n{OUT_REEXTRACT}\n\n{EXIT_CODES}"
+        ),
+        Some("checks") => format!("USAGE:\n{USAGE_CHECKS}\n\n{EXIT_CODES}"),
+        Some("rules") => format!("USAGE:\n{USAGE_RULES}\n\n{EXIT_CODES}"),
+        _ => format!(
+            "{HEADER}\n\nUSAGE:\n{USAGE_DESKTOP}\n{USAGE_CRAWL}\n{USAGE_LIST}\n{USAGE_COMPARE}\n{USAGE_MIGRATE}\n{USAGE_VALIDATE}\n{USAGE_REEXTRACT}\n{USAGE_CHECKS}\n{USAGE_RULES}\n{USAGE_META}\n\nOPTIONS:\n{opts}\n\n{OPT_COMPARE_NOTE}\n\nOUTPUT FILES:\n{OUT_CRAWL}\n{OUT_COMPARE}\n{OUT_MIGRATE}\n{OUT_VALIDATE}\n{OUT_REEXTRACT}\n\n{EXIT_CODES}\n\n{EXAMPLES}"
+        ),
+    }
+}
 
 pub fn run(args: Vec<String>) -> i32 {
     let rest: Vec<String> = args.into_iter().skip(1).collect();
@@ -116,7 +175,14 @@ pub fn run(args: Vec<String>) -> i32 {
             0
         }
         Some("--help") | Some("-h") | Some("help") => {
-            println!("{HELP}");
+            println!("{}", help_text(None));
+            0
+        }
+        Some(
+            cmd @ ("crawl" | "list" | "compare" | "migrate" | "validate-redirects" | "reextract"
+            | "checks" | "rules"),
+        ) if rest[1..].iter().any(|a| a == "--help" || a == "-h") => {
+            println!("{}", help_text(Some(cmd)));
             0
         }
         Some("checks") => {
@@ -142,7 +208,7 @@ pub fn run(args: Vec<String>) -> i32 {
             })
         }
         Some(other) => {
-            eprintln!("error: unknown command '{other}'\n\n{HELP}");
+            eprintln!("error: unknown command '{other}'\n\n{}", help_text(None));
             1
         }
         None => 0,
@@ -185,6 +251,7 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
             "--exclude" => cfg.exclude = val("--exclude")?,
             "--search" => cfg.custom_search = val("--search")?,
             "--extract" => cfg.custom_extract = val("--extract")?,
+            "--extract-max" => cfg.extract_max = num(val("--extract-max")?, "--extract-max")?,
             "--save-html" => cfg.save_html = val("--save-html")?,
             "--save-html-max-kb" => {
                 cfg.save_html_max_kb = num(val("--save-html-max-kb")?, "--save-html-max-kb")?
