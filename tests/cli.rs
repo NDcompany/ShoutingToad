@@ -282,3 +282,73 @@ fn max_local_errors_exits_3() {
     assert_eq!(code, 0, "{stdout}\n{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn run_json_is_written() {
+    let srv = Server::start(|b, _, _| clean_site(b));
+    let dir = out_dir("run_json");
+    let url = srv.url("/");
+    let (code, stdout, stderr) = run(&["crawl", &url, "--out", dir.to_str().unwrap()]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let raw = std::fs::read_to_string(dir.join("run.json")).expect("run.json was written");
+    let v: serde_json::Value = serde_json::from_str(&raw).expect("run.json parses");
+    assert_eq!(v["shoutingtoad"], env!("CARGO_PKG_VERSION"));
+    assert!(v["command"].is_array(), "{v}");
+    assert!(v["settings"]["threads"].is_number(), "{v}");
+    assert!(v["finished"].is_string(), "{v}");
+    assert_eq!(v["exit_code"], 0, "{v}");
+    assert!(v["error_classes"].is_object(), "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn baseline_last() {
+    let srv = Server::start(|b, _, _| clean_site(b));
+    let root = out_dir("baseline_last");
+    let state = root.join("state");
+    let out1 = root.join("out1");
+    let url = srv.url("/");
+
+    let o1 = Command::new(env!("CARGO_BIN_EXE_shouting-toad"))
+        .env("SHOUTINGTOAD_STATE_DIR", &state)
+        .args(["crawl", &url, "--out", out1.to_str().unwrap(), "--quiet"])
+        .output()
+        .expect("first crawl runs");
+    assert_eq!(
+        o1.status.code(),
+        Some(0),
+        "{}\n{}",
+        String::from_utf8_lossy(&o1.stdout),
+        String::from_utf8_lossy(&o1.stderr)
+    );
+
+    let o2 = Command::new(env!("CARGO_BIN_EXE_shouting-toad"))
+        .env("SHOUTINGTOAD_STATE_DIR", &state)
+        .args([
+            "crawl",
+            &url,
+            "--out",
+            out1.to_str().unwrap(),
+            "--baseline",
+            "last",
+            "--quiet",
+        ])
+        .output()
+        .expect("second crawl runs");
+    let stdout2 = String::from_utf8_lossy(&o2.stdout);
+    let stderr2 = String::from_utf8_lossy(&o2.stderr);
+    assert_eq!(o2.status.code(), Some(0), "{stdout2}\n{stderr2}");
+    assert!(
+        !stderr2.contains("does not exist yet"),
+        "must find previous crawl: {stderr2}"
+    );
+    assert!(
+        std::fs::metadata(out1.join("comparison.html")).is_ok_and(|m| m.len() > 0),
+        "comparison.html must be written"
+    );
+    assert!(
+        stdout2.contains("new: 0 issues"),
+        "unchanged site must have zero new issues: {stdout2}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -731,6 +731,7 @@ pub struct Gate {
     pub fail_on_new: Option<Priority>,
     pub summary_md: Option<PathBuf>,
     pub badge: Option<PathBuf>,
+    pub preloaded: Option<Crawl>,
 }
 
 impl Gate {
@@ -759,17 +760,20 @@ impl Gate {
 
     /// Compare with the baseline (a missing baseline file is a first run, not an error), write
     /// the reports, summary and badge. True when `--fail-on-new` is reached.
-    pub fn run(&self, b: &Crawl, audit_b: &Audit, out: &Path) -> Result<bool, String> {
-        let a = match &self.baseline {
-            Some(p) if p.exists() => Some(Crawl::load(p)?),
-            Some(p) => {
-                eprintln!(
-                    "note: baseline {} does not exist yet; nothing to compare with",
-                    p.display()
-                );
-                None
-            }
-            None => None,
+    pub fn run(&mut self, b: &Crawl, audit_b: &Audit, out: &Path) -> Result<bool, String> {
+        let a = match self.preloaded.take() {
+            Some(c) => Some(c),
+            None => match &self.baseline {
+                Some(p) if p.exists() => Some(Crawl::load(p)?),
+                Some(p) => {
+                    eprintln!(
+                        "note: baseline {} does not exist yet; nothing to compare with",
+                        p.display()
+                    );
+                    None
+                }
+                None => None,
+            },
         };
         let audit_a = a.as_ref().map(audit::run);
         let cmp = a

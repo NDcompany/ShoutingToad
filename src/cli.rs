@@ -72,8 +72,9 @@ OPTIONS:
                             is found: high, medium or low
     --fail-on-check <ID>    Exit with code 2 if this check is triggered (repeatable;
                             run `shouting-toad checks` for IDs)
-    --baseline <FILE>       Compare with a previous crawl (.shoutingtoad) and write
-                            comparison.html and CSVs; a missing file is a first run
+    --baseline <FILE|last>  Compare with a previous crawl (.shoutingtoad) and write
+                            comparison.html and CSVs; \"last\" means this site's
+                            previous crawl; a missing file is a first run
     --fail-on-new <LEVEL>   With --baseline: exit with code 2 only for Issues of this
                             priority or higher that are new since the baseline
     --summary-md <FILE>     Write a Markdown summary (PR comment, $GITHUB_STEP_SUMMARY)
@@ -90,6 +91,7 @@ OUTPUT FILES:
         retry_pass.csv, accessibility.html, accessibility.csv, crawl.shoutingtoad (open in the app)
     robots.csv: every host's robots.txt (status, rules for our user agent, sitemaps, AI bots blocked)
     hosts.csv: one row per host: pages tried and OK, the main error class and first error, rate limits, bot checks and the TLS certificate
+    run.json: the version, the command, every setting, timings and error class counts
     internal.csv ends with Error Class, Final URL and Final Status (empty when the final URL was never fetched or gave no response)
     compare, --baseline: comparison.html, comparison.csv (per check),
         comparison_issue_urls.csv (new and fixed URLs), url_changes.csv
@@ -283,13 +285,60 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
             eprintln!("warning: {e}");
         }
     }
+    let start_url = seeds
+        .first()
+        .and_then(|s| crawler::normalize_url(s).ok())
+        .map(|u| u.to_string())
+        .unwrap_or_default();
+    if gate.baseline.as_deref() == Some(std::path::Path::new("last")) {
+        if let Some(last_file) = last_crawl_file(&start_url) {
+            let resolved = std::fs::read_to_string(&last_file)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            // No record yet: keep "last", which reads as a first run.
+            if let Some(p) = resolved {
+                gate.baseline = Some(p);
+            }
+        }
+    }
+    let command = redacted_command(std::env::args());
+    let mut settings =
+        serde_json::to_value(&cfg).map_err(|e| format!("could not serialize settings: {e}"))?;
+    if let Some(obj) = settings.as_object_mut() {
+        obj.insert(
+            "save_html".to_string(),
+            serde_json::Value::String(cfg.save_html.clone()),
+        );
+    }
+    let started_at = chrono::Local::now().to_rfc3339();
+    let version = env!("CARGO_PKG_VERSION");
+    if !quiet {
+        let compact_settings = serde_json::to_string(&settings)
+            .map_err(|e| format!("could not serialize settings: {e}"))?;
+        eprintln!(
+            "ShoutingToad {version} | {} | settings: {compact_settings}",
+            command.join(" ")
+        );
+    }
+    let mut run_json = serde_json::json!({
+        "shoutingtoad": version,
+        "command": command,
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "mode": if list_mode { "list" } else { "crawl" },
+        "target": target,
+        "seeds": seeds.len(),
+        "settings": settings,
+        "out": out.display().to_string(),
+        "started": started_at,
+    });
     let started = Instant::now();
-    let handle = crawler::start(seeds.clone(), list_mode, cfg)?;
+    let handle = crawler::start(seeds, list_mode, cfg)?;
     let mut crawl = Crawl {
-        start_url: crawler::normalize_url(&seeds[0])
-            .map(|u| u.to_string())
-            .unwrap_or_default(),
-        started: chrono::Local::now().to_rfc3339(),
+        start_url,
+        started: started_at,
         ..Default::default()
     };
     if !quiet {
@@ -356,6 +405,16 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
     let audit = audit::run(&crawl);
     let audit_secs = t_audit.elapsed().as_secs_f32();
     let t_write = Instant::now();
+    let project = out.join("crawl.shoutingtoad");
+    if let Some(b) = &gate.baseline {
+        if b.exists() && project.exists() {
+            if let (Ok(cb), Ok(cp)) = (std::fs::canonicalize(b), std::fs::canonicalize(&project)) {
+                if cb == cp {
+                    gate.preloaded = Some(Crawl::load(b)?);
+                }
+            }
+        }
+    }
     std::fs::create_dir_all(&out)
         .map_err(|e| format!("could not create {}: {e}", out.display()))?;
     // The exports are independent and the per-link ones reach hundreds of MB at 50k+ URLs:
@@ -363,7 +422,7 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
     let file =
         |name: &str| File::create(out.join(name)).map(|f| BufWriter::with_capacity(1 << 20, f));
     let file = &file;
-    let (c, a, project) = (&crawl, &audit, out.join("crawl.shoutingtoad"));
+    let (c, a) = (&crawl, &audit);
     type Export<'a> = (
         &'static str,
         Box<dyn FnOnce() -> std::io::Result<()> + Send + 'a>,
@@ -468,6 +527,20 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
             })
     })?;
     let write_secs = t_write.elapsed().as_secs_f32();
+    if !list_mode {
+        if let Some(last_file) = last_crawl_file(&crawl.start_url) {
+            let abs = std::path::absolute(out.join("crawl.shoutingtoad"));
+            let res = abs.and_then(|p| {
+                if let Some(parent) = last_file.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&last_file, p.to_string_lossy().as_bytes())
+            });
+            if let Err(e) = res {
+                eprintln!("warning: could not record last crawl: {e}");
+            }
+        }
+    }
 
     let cat = catalogue();
     let count = |k: Kind| audit.triggered().filter(|(i, _)| cat[*i].kind == k).count();
@@ -511,28 +584,112 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
     });
     let (local_errors, local_total, local_pct) = local_error_share(&crawl.pages);
     let failed_check = fail_checks.iter().any(|&i| !audit.hits[i].is_empty());
+    let pages = crawl.pages.len();
+    let mut error_classes: std::collections::BTreeMap<&'static str, usize> =
+        std::collections::BTreeMap::new();
+    for p in &crawl.pages {
+        if let Some(cls) = p.error_class {
+            *error_classes.entry(cls.label()).or_insert(0) += 1;
+        }
+    }
+    let finished_at = crawl.finished.clone();
     // ponytail: the process exits right after this; freeing millions of small allocations one
     // by one takes ~10s at 50k URLs, so leave it to the OS.
     std::mem::forget((crawl, audit));
-    if local_pct > max_local_errors {
+    let exit_code = if local_pct > max_local_errors {
         eprintln!(
             "Failing: {local_errors} of {local_total} URLs ({local_pct:.1}%) failed on our side (local network or DNS), above --max-local-errors {max_local_errors}%. Check the connection and run again."
         );
-        return Ok(3);
-    }
-    if failed_level {
+        3
+    } else if failed_level {
         eprintln!("Failing: issues at or above the --fail-on threshold were found.");
-        return Ok(2);
-    }
-    if failed_check {
+        2
+    } else if failed_check {
         eprintln!("Failing: a check named with --fail-on-check was triggered.");
-        return Ok(2);
-    }
-    if failed_new {
+        2
+    } else if failed_new {
         eprintln!("Failing: new issues at or above the --fail-on-new threshold were found.");
-        return Ok(2);
+        2
+    } else {
+        0
+    };
+    if let Some(obj) = run_json.as_object_mut() {
+        obj.insert("finished".to_string(), serde_json::json!(finished_at));
+        obj.insert("pages".to_string(), serde_json::json!(pages));
+        obj.insert("crawl_secs".to_string(), serde_json::json!(crawl_secs));
+        obj.insert("audit_secs".to_string(), serde_json::json!(audit_secs));
+        obj.insert("write_secs".to_string(), serde_json::json!(write_secs));
+        obj.insert("exit_code".to_string(), serde_json::json!(exit_code));
+        obj.insert(
+            "error_classes".to_string(),
+            serde_json::json!(error_classes),
+        );
     }
-    Ok(0)
+    let run_json_bytes = serde_json::to_string_pretty(&run_json)
+        .map_err(|e| format!("could not serialize run.json: {e}"))?;
+    std::fs::write(out.join("run.json"), run_json_bytes)
+        .map_err(|e| format!("could not write run.json: {e}"))?;
+    Ok(exit_code)
+}
+
+fn redacted_command<I, S>(args: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut hide_next = false;
+    args.into_iter()
+        .map(|a| {
+            let s = a.into();
+            if hide_next {
+                hide_next = false;
+                "<hidden>".to_string()
+            } else {
+                hide_next = s == "--crux-key";
+                s
+            }
+        })
+        .collect()
+}
+
+fn state_dir() -> Option<PathBuf> {
+    if let Some(v) = std::env::var_os("SHOUTINGTOAD_STATE_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(v));
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|v| PathBuf::from(v).join("ShoutingToad"))
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(v) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(v).join("shoutingtoad"));
+        }
+        std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|v| {
+            PathBuf::from(v)
+                .join(".local")
+                .join("share")
+                .join("shoutingtoad")
+        })
+    }
+}
+
+fn last_crawl_file(start_url: &str) -> Option<PathBuf> {
+    let parsed = url::Url::parse(start_url).ok()?;
+    let host = parsed.host_str().filter(|h| !h.is_empty())?;
+    let safe_host: String = host
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    Some(state_dir()?.join("last").join(format!("{safe_host}.txt")))
 }
 
 /// `rules validate <PATH>…` and `rules list <PATH>…`.
@@ -652,5 +809,13 @@ mod tests {
         let (local, total, pct) = local_error_share(&at_limit);
         assert_eq!((local, total), (3, 100));
         assert!(pct <= 3.0);
+    }
+
+    #[test]
+    fn crux_key_is_hidden() {
+        let cmd = redacted_command(["shouting-toad", "crawl", "x", "--crux-key", "SECRET123"]);
+        let joined = cmd.join(" ");
+        assert!(!joined.contains("SECRET123"), "{joined}");
+        assert!(joined.contains("<hidden>"), "{joined}");
     }
 }
