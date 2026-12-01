@@ -89,6 +89,8 @@ const OPT_CRAWL_TAIL: &str =
     --rules <PATH>          Add the checks in a rule pack file, or in every .toml pack
                             in a folder (repeatable; see docs/rule-packs.md)
     --format <csv|ndjson|both>  csv (default) writes the CSV and HTML reports; ndjson writes pages.ndjson, one JSON object per URL (see docs/ndjson.md); both writes all
+    --exports <LIST>  Files to write, comma-separated: report, issues, issue_urls, internal, inlinks, outlinks, images, redirects, ai_bots, accessibility, crawl, retry_pass, robots, hosts, or all (default all; list mode over 5,000 URLs leaves out inlinks, outlinks and images)
+    --timings  Print how long each report file took to write
     --resume                Continue a run that stopped, in the same --out folder: list mode skips URLs already in pages.ndjson; a site crawl continues from checkpoint.json
     --quiet                 Only print the summary";
 const OPT_COMPARE: &str =
@@ -239,6 +241,67 @@ impl Format {
     }
 }
 
+const VALID_EXPORTS: [&str; 14] = [
+    "report",
+    "issues",
+    "issue_urls",
+    "internal",
+    "inlinks",
+    "outlinks",
+    "images",
+    "redirects",
+    "ai_bots",
+    "accessibility",
+    "crawl",
+    "retry_pass",
+    "robots",
+    "hosts",
+];
+
+fn parse_exports(raw: &str) -> Result<std::collections::HashSet<String>, String> {
+    if raw.trim().is_empty() {
+        return Err(format!(
+            "--exports needs at least one name (valid: {}, all)",
+            VALID_EXPORTS.join(", ")
+        ));
+    }
+    let mut set = std::collections::HashSet::new();
+    for part in raw.split(',') {
+        let name = part.trim();
+        if name == "all" {
+            set.extend(VALID_EXPORTS.iter().map(|s| (*s).to_string()));
+        } else if VALID_EXPORTS.contains(&name) {
+            set.insert(name.to_string());
+        } else {
+            return Err(format!(
+                "unknown export '{name}' (valid: {}, all)",
+                VALID_EXPORTS.join(", ")
+            ));
+        }
+    }
+    Ok(set)
+}
+
+fn export_key(filename: &str) -> &'static str {
+    match filename {
+        "report.html" => "report",
+        "issues.csv" => "issues",
+        "issue_urls.csv" => "issue_urls",
+        "internal.csv" => "internal",
+        "inlinks.csv" => "inlinks",
+        "outlinks.csv" => "outlinks",
+        "images.csv" => "images",
+        "redirects.csv" => "redirects",
+        "ai_bots.csv" => "ai_bots",
+        "accessibility.html" | "accessibility.csv" => "accessibility",
+        "crawl.shoutingtoad" => "crawl",
+        "retry_pass.csv" => "retry_pass",
+        "robots.csv" => "robots",
+        "hosts.csv" => "hosts",
+        _ => unreachable!("unknown export file {filename}"),
+    }
+}
+
 pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
     let list_mode = args[0] == "list";
     let mut cfg = Config::default();
@@ -249,6 +312,8 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
     let mut gate = Gate::default();
     let mut quiet = false;
     let mut format: Option<Format> = None;
+    let mut exports_filter: Option<std::collections::HashSet<String>> = None;
+    let mut timings = false;
     let mut resume = false;
     let mut target: Option<String> = None;
     let mut crux = crate::cwv::CruxConfig::default();
@@ -315,6 +380,8 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
             "--crux-max-urls" => crux.max_urls = num(val("--crux-max-urls")?, "--crux-max-urls")?,
             "--quiet" | "-q" => quiet = true,
             "--format" => format = Some(Format::parse(&val("--format")?)?),
+            "--exports" => exports_filter = Some(parse_exports(&val("--exports")?)?),
+            "--timings" => timings = true,
             "--resume" => resume = true,
             "--fail-on" => fail_on = Some(compare::parse_level(&val("--fail-on")?)?),
             "--fail-on-check" => fail_check_ids.push(val("--fail-on-check")?),
@@ -714,23 +781,56 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
             Box::new(move || report::hosts_csv_to(file("hosts.csv")?, c).map(drop)),
         ));
     }
-    let keep_export = |name: &str| match format {
-        Format::Csv | Format::Both => true,
-        Format::Ndjson => name == "crawl.shoutingtoad",
+    let exports_filter = match exports_filter {
+        Some(set) => Some(set),
+        None if list_mode && crawl.pages.len() > 5_000 && format != Format::Ndjson => {
+            if !quiet {
+                eprintln!(
+                    "Note: list mode over 5,000 URLs leaves out inlinks, outlinks and images by default; pass --exports all to include them."
+                );
+            }
+            let mut set: std::collections::HashSet<String> =
+                VALID_EXPORTS.iter().map(|s| (*s).to_string()).collect();
+            set.remove("inlinks");
+            set.remove("outlinks");
+            set.remove("images");
+            Some(set)
+        }
+        None => None,
+    };
+    let keep_export = |name: &str| {
+        let fmt_ok = match format {
+            Format::Csv | Format::Both => true,
+            Format::Ndjson => name == "crawl.shoutingtoad",
+        };
+        fmt_ok
+            && exports_filter
+                .as_ref()
+                .is_none_or(|set| set.contains(export_key(name)))
     };
     exports.retain(|(name, _)| keep_export(name));
-    std::thread::scope(|s| {
+    let export_timings = std::thread::scope(|s| {
         let running: Vec<_> = exports
             .into_iter()
-            .map(|(name, f)| (name, s.spawn(f)))
-            .collect();
-        running
-            .into_iter()
-            .try_for_each(|(name, h)| match h.join() {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(e)) => Err(format!("could not write {name}: {e}")),
-                Err(_) => Err(format!("could not write {name}: the export crashed")),
+            .map(|(name, f)| {
+                (
+                    name,
+                    s.spawn(move || {
+                        let t = Instant::now();
+                        f().map(|()| t.elapsed())
+                    }),
+                )
             })
+            .collect();
+        let mut times = Vec::with_capacity(running.len());
+        for (name, h) in running {
+            match h.join() {
+                Ok(Ok(dur)) => times.push((name, dur)),
+                Ok(Err(e)) => return Err(format!("could not write {name}: {e}")),
+                Err(_) => return Err(format!("could not write {name}: the export crashed")),
+            }
+        }
+        Ok(times)
     })?;
     let write_secs = t_write.elapsed().as_secs_f32();
     if !list_mode {
@@ -758,6 +858,11 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
         audit.health_score(&crawl)
     );
     println!("Audit took {audit_secs:.1}s, writing reports took {write_secs:.1}s");
+    if timings {
+        for (name, dur) in &export_timings {
+            println!("  {name} {:.2}s", dur.as_secs_f64());
+        }
+    }
     println!(
         "{} issues, {} warnings, {} opportunities ({} checks run)",
         count(Kind::Issue),

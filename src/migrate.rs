@@ -1052,6 +1052,7 @@ fn takes_value(opt: &str) -> bool {
             | "--max-retry-after"
             | "--max-local-errors"
             | "--format"
+            | "--exports"
     )
 }
 

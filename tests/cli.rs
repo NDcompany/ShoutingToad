@@ -811,3 +811,57 @@ fn resume_crawl_cli() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn exports_filter() {
+    let srv = Server::start(|b, _, _| clean_site(b));
+    let dir = out_dir("exports_filter");
+    std::fs::create_dir_all(&dir).unwrap();
+    let urls_file = dir.join("urls.txt");
+    std::fs::write(
+        &urls_file,
+        format!("{}\n{}\n", srv.url("/"), srv.url("/about")),
+    )
+    .unwrap();
+
+    let out = dir.join("out");
+    let (code, stdout, stderr) = run(&[
+        "list",
+        urls_file.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--exports",
+        "internal,hosts",
+        "--timings",
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(out.join("internal.csv").is_file());
+    assert!(out.join("hosts.csv").is_file());
+    assert!(out.join("run.json").is_file());
+    for skipped in [
+        "report.html",
+        "issues.csv",
+        "outlinks.csv",
+        "crawl.shoutingtoad",
+    ] {
+        assert!(!out.join(skipped).exists(), "{skipped} must not be written");
+    }
+    assert!(stdout.contains("  internal.csv "), "{stdout}");
+    assert!(stdout.contains("  hosts.csv "), "{stdout}");
+
+    let (code, _, stderr) = run(&[
+        "list",
+        urls_file.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--exports",
+        "bogus",
+    ]);
+    assert_eq!(code, 1, "{stderr}");
+    for valid in ["report", "internal", "hosts", "accessibility", "all"] {
+        assert!(stderr.contains(valid), "missing '{valid}' in: {stderr}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

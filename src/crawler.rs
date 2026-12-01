@@ -267,7 +267,7 @@ struct Shared {
     robots_rows: Mutex<HashMap<String, RobotsRow>>,
     tls: Mutex<HashMap<String, crate::tls::TlsCert>>,
     /// Grows when the start URL redirects to its www / non-www twin.
-    internal_hosts: std::sync::RwLock<Vec<String>>,
+    internal_hosts: std::sync::RwLock<HashSet<String>>,
     root_domain: String,
     include: Option<Regex>,
     exclude: Option<Regex>,
@@ -312,13 +312,11 @@ pub fn start(seeds: Vec<String>, list_mode: bool, cfg: Config) -> Result<Handle,
         .build()
         .map_err(|e| format!("Could not create HTTP client: {e}"))?;
 
-    let mut internal_hosts: Vec<String> = urls
+    let root_domain = site_host(urls[0].host_str().unwrap_or(""));
+    let internal_hosts: HashSet<String> = urls
         .iter()
-        .filter_map(|u| u.host_str().map(|h| h.to_string()))
+        .filter_map(|u| u.host_str().map(site_host))
         .collect();
-    internal_hosts.sort();
-    internal_hosts.dedup();
-    let root_domain = internal_hosts[0].trim_start_matches("www.").to_string();
 
     let (tx, rx) = channel();
     let stop = Arc::new(AtomicBool::new(false));
@@ -683,10 +681,7 @@ fn resolve_start(sh: &Shared, start: &Url) -> Option<Url> {
         return None;
     }
     if let Some(h) = cur.host_str() {
-        let mut hosts = sh.internal_hosts.write().unwrap();
-        if !hosts.iter().any(|x| x == h) {
-            hosts.push(h.to_string());
-        }
+        sh.internal_hosts.write().unwrap().insert(site_host(h));
     }
     Some(cur)
 }
@@ -923,30 +918,23 @@ fn finalize_retries(page: &mut Page, job: &Job) {
     }
 }
 
+fn site_host(host: &str) -> String {
+    let lower = host.to_ascii_lowercase();
+    lower.strip_prefix("www.").unwrap_or(&lower).to_string()
+}
+
 fn is_internal(sh: &Shared, url: &str) -> bool {
     let Some(host) = Url::parse(url)
         .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_string()))
+        .and_then(|u| u.host_str().map(site_host))
     else {
         return false;
     };
-    if sh
-        .internal_hosts
-        .read()
-        .unwrap()
-        .iter()
-        .any(|h| same_site(h, &host))
-    {
+    if sh.internal_hosts.read().unwrap().contains(&host) {
         return true;
     }
     sh.cfg.crawl_subdomains
         && (host == sh.root_domain || host.ends_with(&format!(".{}", sh.root_domain)))
-}
-
-/// www and non-www are one site, as the checks treat them, so a start URL that
-/// redirects to its www (or bare) host keeps crawling.
-fn same_site(a: &str, b: &str) -> bool {
-    a.trim_start_matches("www.") == b.trim_start_matches("www.")
 }
 
 /// Internal URL passes the include and exclude patterns.
@@ -1728,12 +1716,21 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
         let follow_links = !sh.list_mode
             && next_depth <= sh.cfg.max_depth
             && (!page_nofollow || sh.cfg.follow_nofollow);
-        for l in d.links.iter().chain(&js_links) {
-            if l.nofollow && !sh.cfg.follow_nofollow {
-                continue;
-            }
-            if is_internal(sh, &l.url) {
-                if follow_links && wanted(sh, &l.url) {
+        if follow_links || sh.cfg.check_external {
+            for l in d.links.iter().chain(&js_links) {
+                if l.nofollow && !sh.cfg.follow_nofollow {
+                    continue;
+                }
+                if is_internal(sh, &l.url) {
+                    if follow_links && wanted(sh, &l.url) {
+                        found.push(Job::new(
+                            l.url.clone(),
+                            next_depth,
+                            Source::Link,
+                            String::new(),
+                        ));
+                    }
+                } else if sh.cfg.check_external {
                     found.push(Job::new(
                         l.url.clone(),
                         next_depth,
@@ -1741,13 +1738,6 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
                         String::new(),
                     ));
                 }
-            } else if sh.cfg.check_external {
-                found.push(Job::new(
-                    l.url.clone(),
-                    next_depth,
-                    Source::Link,
-                    String::new(),
-                ));
             }
         }
         if sh.cfg.check_resources {
@@ -1792,12 +1782,72 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
 mod tests {
     use super::*;
 
+    fn test_shared(hosts: &[&str], crawl_subdomains: bool) -> Shared {
+        let (tx, _rx) = channel();
+        let mut set = HashSet::new();
+        for h in hosts {
+            set.insert(site_host(h));
+        }
+        let root_domain = hosts.first().map(|h| site_host(h)).unwrap_or_default();
+        Shared {
+            cfg: Config {
+                crawl_subdomains,
+                ..Default::default()
+            },
+            list_mode: false,
+            client: reqwest::blocking::Client::new(),
+            queue: Mutex::new(Queue {
+                jobs: VecDeque::new(),
+                delayed: BinaryHeap::new(),
+                seq: 0,
+                in_flight: Vec::new(),
+                seen: HashSet::new(),
+                meta: 0,
+                active: 0,
+            }),
+            cv: Condvar::new(),
+            stop: Arc::new(AtomicBool::new(false)),
+            pause: Arc::new(AtomicBool::new(false)),
+            hosts: HostTable::default(),
+            delay: Duration::ZERO,
+            ids: AtomicUsize::new(1),
+            crawled: AtomicUsize::new(0),
+            robots: Mutex::new(HashMap::new()),
+            robots_rows: Mutex::new(HashMap::new()),
+            tls: Mutex::new(HashMap::new()),
+            internal_hosts: std::sync::RwLock::new(set),
+            root_domain,
+            include: None,
+            exclude: None,
+            custom_search: None,
+            custom_extract: None,
+            html_store: None,
+            ai_sample: Default::default(),
+            rules: None,
+            renderer: std::sync::OnceLock::new(),
+            held: Mutex::new(Vec::new()),
+            in_retry_pass: AtomicBool::new(false),
+            checkpoint_lock: Mutex::new(()),
+            tx,
+        }
+    }
+
     #[test]
     fn www_and_bare_host_are_one_site() {
-        assert!(same_site("example.com", "www.example.com"));
-        assert!(same_site("www.example.com", "example.com"));
-        assert!(!same_site("example.com", "shop.example.com"));
-        assert!(!same_site("example.com", "example.org"));
+        assert_eq!(site_host("example.com"), site_host("www.example.com"));
+        assert_eq!(site_host("www.example.com"), site_host("example.com"));
+        assert_ne!(site_host("example.com"), site_host("shop.example.com"));
+        assert_ne!(site_host("example.com"), site_host("example.org"));
+    }
+
+    #[test]
+    fn is_internal_treats_www_and_case_as_one_site() {
+        let sh = test_shared(&["www.Example.com"], false);
+        assert!(is_internal(&sh, "https://www.Example.com/a"));
+        assert!(is_internal(&sh, "https://example.com/b"));
+        assert!(is_internal(&sh, "https://EXAMPLE.com/c"));
+        assert!(!is_internal(&sh, "https://shop.example.com/d"));
+        assert!(!is_internal(&sh, "https://example.org/e"));
     }
 
     #[test]
