@@ -105,6 +105,34 @@ impl Robots {
         self.groups_for(agent).iter().find_map(|g| g.crawl_delay)
     }
 
+    /// Agent token of the group applying to `agent` (matched name, `*`, or empty if none),
+    /// and the number of allow and disallow rules in those groups.
+    pub fn group_summary(&self, agent: &str) -> (String, usize, usize) {
+        let agent = agent.to_ascii_lowercase();
+        let groups = self.groups_for(&agent);
+        if groups.is_empty() {
+            return (String::new(), 0, 0);
+        }
+        let token = groups
+            .iter()
+            .flat_map(|g| &g.agents)
+            .find(|a| *a != "*" && !a.is_empty() && agent.contains(a.as_str()))
+            .cloned()
+            .unwrap_or_else(|| "*".to_string());
+        let mut allow = 0;
+        let mut disallow = 0;
+        for g in groups {
+            for (is_allow, _) in &g.rules {
+                if *is_allow {
+                    allow += 1;
+                } else {
+                    disallow += 1;
+                }
+            }
+        }
+        (token, allow, disallow)
+    }
+
     /// True when `/` is disallowed for the agent.
     pub fn disallows_all(&self, agent: &str) -> bool {
         !self.is_allowed("/", agent)
@@ -261,5 +289,22 @@ Disallow: /private
     #[test]
     fn empty_file_allows_everything() {
         assert!(Robots::parse("").is_allowed("/x", "shoutingtoad"));
+    }
+
+    #[test]
+    fn group_summary_reports_token_and_rule_counts() {
+        let star = Robots::parse("User-agent: *\nDisallow: /private\nAllow: /public\n");
+        assert_eq!(star.group_summary("shoutingtoad"), ("*".into(), 1, 1));
+
+        let specific = Robots::parse(
+            "User-agent: *\nDisallow: /\n\nUser-agent: Googlebot\nUser-agent: ShoutingToad\nAllow: /\nDisallow: /a\nDisallow: /b\n",
+        );
+        assert_eq!(
+            specific.group_summary("shoutingtoad"),
+            ("shoutingtoad".into(), 1, 2)
+        );
+
+        let other = Robots::parse("User-agent: GPTBot\nDisallow: /\n");
+        assert_eq!(other.group_summary("shoutingtoad"), (String::new(), 0, 0));
     }
 }

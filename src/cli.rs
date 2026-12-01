@@ -86,8 +86,9 @@ OPTIONS:
 
 OUTPUT FILES:
     crawl, list: report.html, issues.csv, issue_urls.csv, internal.csv, inlinks.csv,
-        outlinks.csv, images.csv, redirects.csv, ai_bots.csv, retry_pass.csv,
+        outlinks.csv, images.csv, redirects.csv, ai_bots.csv, robots.csv, retry_pass.csv,
         accessibility.html, accessibility.csv, crawl.shoutingtoad (open in the app)
+    robots.csv: every host's robots.txt (status, rules for our user agent, sitemaps, AI bots blocked)
     internal.csv ends with Error Class, Final URL and Final Status (empty when the final URL was never fetched or gave no response)
     compare, --baseline: comparison.html, comparison.csv (per check),
         comparison_issue_urls.csv (new and fixed URLs), url_changes.csv
@@ -426,6 +427,12 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
         exports.push((
             "retry_pass.csv",
             Box::new(move || file("retry_pass.csv")?.write_all(csv.as_bytes())),
+        ));
+    }
+    if !c.site.robots_files.is_empty() {
+        exports.push((
+            "robots.csv",
+            Box::new(move || report::robots_csv_to(file("robots.csv")?, c).map(drop)),
         ));
     }
     std::thread::scope(|s| {

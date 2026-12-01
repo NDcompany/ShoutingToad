@@ -502,6 +502,47 @@ pub fn redirects_csv_to<W: io::Write>(w: W, crawl: &Crawl) -> io::Result<W> {
     out.finish()
 }
 
+pub fn robots_csv_to<W: io::Write>(w: W, crawl: &Crawl) -> io::Result<W> {
+    let mut out = Csv::new(
+        w,
+        &[
+            "host",
+            "robots_url",
+            "status",
+            "error_class",
+            "bytes",
+            "redirected",
+            "group_matched",
+            "allow_rules",
+            "disallow_rules",
+            "crawl_delay",
+            "sitemaps",
+            "ai_bots_blocked",
+        ],
+    )?;
+    for r in &crawl.site.robots_files {
+        let error_class = r.error_class.map(|c| c.label()).unwrap_or("");
+        let crawl_delay = r.crawl_delay.map(|d| d.to_string()).unwrap_or_default();
+        let sitemaps = r.sitemaps.join(";");
+        let ai_bots_blocked = r.ai_bots_blocked.join(";");
+        out.row(&[
+            &r.host,
+            &r.url,
+            &r.status,
+            &error_class,
+            &r.bytes,
+            &r.redirected,
+            &r.group,
+            &r.allow_rules,
+            &r.disallow_rules,
+            &crawl_delay,
+            &sitemaps,
+            &ai_bots_blocked,
+        ])?;
+    }
+    out.finish()
+}
+
 pub fn suggestions_csv(s: &[Suggestion]) -> String {
     let mut out = row(&cells![
         "Address",

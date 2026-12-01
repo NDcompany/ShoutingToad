@@ -1052,3 +1052,102 @@ fn meta_refresh_list_mode_csv_and_validate() {
     );
     assert!(val_f[2].problems.is_empty(), "{:?}", val_f[2].problems);
 }
+
+#[test]
+fn robots_csv_lists_every_host() {
+    let srv_a = Server::start(|b, _, _| {
+        site(
+            b,
+            &[("/page", Doc::good(b, "/page", "Page A"))],
+            vec![(
+                "/robots.txt",
+                Route::new(
+                    200,
+                    "text/plain",
+                    "User-agent: *\nDisallow: /private\nSitemap: http://a/sitemap.xml\n\nUser-agent: GPTBot\nDisallow: /\n",
+                ),
+            )],
+        )
+    });
+    let srv_b = Server::start(|b, _, _| {
+        site(
+            b,
+            &[("/page", Doc::good(b, "/page", "Page B"))],
+            vec![("/robots.txt", Route::new(404, "text/plain", ""))],
+        )
+    });
+
+    let c = crawl(
+        &[srv_a.url("/page"), srv_b.url("/page")],
+        true,
+        Config {
+            check_external: false,
+            crawl_sitemaps: false,
+            ai_bots: false,
+            ..config()
+        },
+    );
+    assert_eq!(c.site.robots_files.len(), 2, "{:?}", c.site.robots_files);
+
+    let host_a = shouting_toad::hosts::host_key(&srv_a.base);
+    let host_b = shouting_toad::hosts::host_key(&srv_b.base);
+    let row_a = c
+        .site
+        .robots_files
+        .iter()
+        .find(|r| r.host == host_a)
+        .expect("row for host A");
+    assert_eq!(row_a.status, 200);
+    assert_eq!(row_a.group, "*");
+    assert_eq!(row_a.allow_rules, 0);
+    assert_eq!(row_a.disallow_rules, 1);
+    assert_eq!(row_a.sitemaps, vec!["http://a/sitemap.xml"]);
+    assert!(
+        row_a.ai_bots_blocked.iter().any(|b| b == "GPTBot"),
+        "{:?}",
+        row_a.ai_bots_blocked
+    );
+
+    let row_b = c
+        .site
+        .robots_files
+        .iter()
+        .find(|r| r.host == host_b)
+        .expect("row for host B");
+    assert_eq!(row_b.status, 404);
+
+    let buf = shouting_toad::report::robots_csv_to(Vec::new(), &c).unwrap();
+    let csv = String::from_utf8(buf).unwrap();
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines.len(), 3, "{csv}");
+    assert_eq!(
+        lines[0],
+        "host,robots_url,status,error_class,bytes,redirected,group_matched,allow_rules,disallow_rules,crawl_delay,sitemaps,ai_bots_blocked"
+    );
+}
+
+#[test]
+fn robots_csv_records_dead_host_error_class() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let dead_url = format!("http://127.0.0.1:{port}/page");
+    let c = crawl(
+        &[dead_url],
+        true,
+        Config {
+            check_external: false,
+            crawl_sitemaps: false,
+            ai_bots: false,
+            retry_pass: false,
+            ..config()
+        },
+    );
+    assert_eq!(c.site.robots_files.len(), 1, "{:?}", c.site.robots_files);
+    let row = &c.site.robots_files[0];
+    assert_eq!(row.status, 0);
+    assert_eq!(
+        row.error_class,
+        Some(shouting_toad::net::ErrorClass::ConnectRefused)
+    );
+}

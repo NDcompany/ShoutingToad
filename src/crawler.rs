@@ -1,7 +1,7 @@
 //! Multi-threaded spider. Fetches URLs, parses HTML and streams [`Page`]s out.
 
 use crate::hosts::{host_key, HostTable};
-use crate::model::{Page, RobotsInfo, SiteInfo, SitemapInfo, Source};
+use crate::model::{Page, RobotsInfo, RobotsRow, SiteInfo, SitemapInfo, Source};
 use crate::parse::{decode_body, parse_html_probed};
 use crate::robots::Robots;
 use regex::Regex;
@@ -236,6 +236,7 @@ struct Shared {
     ids: AtomicUsize,
     crawled: AtomicUsize,
     robots: Mutex<HashMap<String, Option<Arc<Robots>>>>,
+    robots_rows: Mutex<HashMap<String, RobotsRow>>,
     /// Grows when the start URL redirects to its www / non-www twin.
     internal_hosts: std::sync::RwLock<Vec<String>>,
     root_domain: String,
@@ -323,6 +324,7 @@ pub fn start(seeds: Vec<String>, list_mode: bool, cfg: Config) -> Result<Handle,
         ids: AtomicUsize::new(1),
         crawled: AtomicUsize::new(0),
         robots: Mutex::new(HashMap::new()),
+        robots_rows: Mutex::new(HashMap::new()),
         internal_hosts: std::sync::RwLock::new(internal_hosts),
         root_domain,
         ai_sample: Default::default(),
@@ -486,6 +488,12 @@ fn run(sh: Arc<Shared>, seeds: Vec<Url>) {
         }
     }
     drop(_close);
+    site.robots_files = std::mem::take(&mut *sh.robots_rows.lock().unwrap())
+        .into_values()
+        .collect();
+    site.robots_files
+        .sort_by(|a, b| a.host.cmp(&b.host).then_with(|| a.url.cmp(&b.url)));
+    let _ = sh.tx.send(Event::Site(Box::new(site.clone())));
     // List mode audits given URLs (often old, redirecting ones): no "site" to test bots on.
     if sh.cfg.ai_bots && !sh.list_mode && !sh.stop.load(Ordering::Relaxed) {
         ai_phase(&sh, site, &seeds[0]);
@@ -1071,6 +1079,7 @@ fn fetch_robots(sh: &Shared, url: &Url, primary: bool, site: &mut SiteInfo) -> O
     let mut current = robots_url.clone();
     let mut redirected = false;
     let mut result = None;
+    let mut error_class = None;
     for _ in 0..5 {
         match fetch(sh, &current, false, 1024 * 1024) {
             Ok(r) if (300..400).contains(&r.status) => {
@@ -1092,6 +1101,7 @@ fn fetch_robots(sh: &Shared, url: &Url, primary: bool, site: &mut SiteInfo) -> O
                 break;
             }
             Err(e) => {
+                error_class = Some(e.class);
                 let _ = sh.tx.send(Event::Log(format!("robots.txt: {e}")));
                 break;
             }
@@ -1101,8 +1111,39 @@ fn fetch_robots(sh: &Shared, url: &Url, primary: bool, site: &mut SiteInfo) -> O
         .as_ref()
         .filter(|r| r.status == 200)
         .map(|r| Arc::new(Robots::parse(&String::from_utf8_lossy(&r.body))));
+    let agent = sh.cfg.robots_agent();
+    let (group, allow_rules, disallow_rules) = rules
+        .as_ref()
+        .map(|r| r.group_summary(&agent))
+        .unwrap_or_default();
+    let row = RobotsRow {
+        host: host_key(&robots_url),
+        url: robots_url.clone(),
+        status: result.as_ref().map(|r| r.status).unwrap_or(0),
+        error_class: if result.is_some() { None } else { error_class },
+        bytes: result.as_ref().map(|r| r.body.len()).unwrap_or(0),
+        redirected,
+        group,
+        allow_rules,
+        disallow_rules,
+        crawl_delay: rules.as_ref().and_then(|r| r.crawl_delay(&agent)),
+        sitemaps: rules
+            .as_ref()
+            .map(|r| r.sitemaps.clone())
+            .unwrap_or_default(),
+        ai_bots_blocked: rules
+            .as_ref()
+            .map(|r| {
+                crate::ai_search::BOTS
+                    .iter()
+                    .filter(|b| !r.is_allowed_token("/", b.name))
+                    .map(|b| b.name.to_string())
+                    .collect()
+            })
+            .unwrap_or_default(),
+    };
+    sh.robots_rows.lock().unwrap().insert(row.url.clone(), row);
     if primary {
-        let agent = sh.cfg.robots_agent();
         site.robots = Some(RobotsInfo {
             url: robots_url.clone(),
             status: result.as_ref().map(|r| r.status).unwrap_or(0),

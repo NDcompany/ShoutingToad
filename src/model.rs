@@ -403,10 +403,28 @@ pub struct RobotsInfo {
     pub noindex_lines: usize,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RobotsRow {
+    pub host: String,
+    pub url: String,
+    pub status: u16,
+    pub error_class: Option<crate::net::ErrorClass>,
+    pub bytes: usize,
+    pub redirected: bool,
+    pub group: String,
+    pub allow_rules: usize,
+    pub disallow_rules: usize,
+    pub crawl_delay: Option<f32>,
+    pub sitemaps: Vec<String>,
+    pub ai_bots_blocked: Vec<String>,
+}
+
 /// Site-wide facts gathered outside normal page fetching.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SiteInfo {
     pub robots: Option<RobotsInfo>,
+    #[serde(default)]
+    pub robots_files: Vec<RobotsRow>,
     pub sitemaps: Vec<SitemapInfo>,
     pub sitemap_urls: Vec<String>,
     /// False in list mode, where sitemaps are not looked for.
