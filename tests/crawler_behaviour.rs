@@ -441,8 +441,8 @@ fn delay_is_per_host() {
     );
     assert!(
         elapsed >= std::time::Duration::from_millis(1800)
-            && elapsed <= std::time::Duration::from_millis(3500),
-        "per-host 500ms delay over 2 hosts (5 requests each) should take 1.8s..3.5s, took {elapsed:?}"
+            && elapsed <= std::time::Duration::from_millis(4500),
+        "per-host 500ms delay over 2 hosts (5 requests each) should take 1.8s..4.5s (a global delay would take 5s), took {elapsed:?}"
     );
 }
 

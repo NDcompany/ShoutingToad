@@ -163,6 +163,7 @@ pub fn internal_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -> io::
             "Meta Refresh URL",
             "Meta Refresh Delay",
             "From Seed",
+            "Tech",
         ])
         .copied()
         .collect::<Vec<_>>(),
@@ -180,6 +181,12 @@ pub fn internal_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -> io::
         let (mr_delay, mr_url) = crate::audit::meta_refresh_parts(p).unwrap_or((None, None));
         let mr_url = mr_url.map(|u| u.to_string()).unwrap_or_default();
         let mr_delay = mr_delay.map(|d| d.to_string()).unwrap_or_default();
+        let tech = p
+            .tech
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
         out.row(&[
             &p.url,
             &p.kind(),
@@ -233,6 +240,7 @@ pub fn internal_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -> io::
             &mr_url,
             &mr_delay,
             &p.from_seed.as_deref().unwrap_or(""),
+            &tech,
         ])?;
     }
     out.finish()
@@ -674,6 +682,29 @@ pub fn hosts_csv_to<W: io::Write>(w: W, crawl: &Crawl) -> io::Result<W> {
             &tls_names,
             &tls_error_class,
         ])?;
+    }
+    out.finish()
+}
+
+pub fn tech_csv_to<W: io::Write>(w: W, crawl: &Crawl) -> io::Result<W> {
+    let mut out = Csv::new(
+        w,
+        &[
+            "url", "group", "id", "name", "category", "version", "evidence",
+        ],
+    )?;
+    for p in &crawl.pages {
+        for t in &p.tech {
+            out.row(&[
+                &p.url,
+                &t.group,
+                &t.id,
+                &t.name,
+                &t.category,
+                &t.version,
+                &t.evidence,
+            ])?;
+        }
     }
     out.finish()
 }

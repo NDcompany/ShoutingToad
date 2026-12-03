@@ -177,6 +177,18 @@ pub struct HtmlData {
     pub rule_probes: Box<[u16]>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TechHit {
+    pub id: String,
+    pub name: String,
+    pub group: String,
+    pub category: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub version: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub evidence: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Page {
     pub id: usize,
@@ -211,6 +223,9 @@ pub struct Page {
     /// Listed seed URL this page was picked from when `--per-site-pages` is used.
     #[serde(default)]
     pub from_seed: Option<String>,
+    /// Detected technologies and trackers on HTML pages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tech: Vec<TechHit>,
     /// After JavaScript rendering (only when rendering was on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rendered: Option<Box<crate::render::Rendered>>,

@@ -78,6 +78,10 @@ pub struct Config {
     pub per_site_pages: usize,
     /// Regex alternatives (most wanted first) to pick key pages in list mode.
     pub page_match: String,
+    /// Run built-in technology and tracker detection on HTML pages.
+    pub tech: bool,
+    /// Extra technology fingerprints TOML file; empty = built-in only.
+    pub fingerprints: String,
     /// First page id assigned by [`Shared::ids`] (used when resuming).
     #[serde(skip)]
     pub first_id: usize,
@@ -122,6 +126,8 @@ impl Default for Config {
             retry_pass: true,
             per_site_pages: 0,
             page_match: DEFAULT_PAGE_MATCH.to_string(),
+            tech: true,
+            fingerprints: String::new(),
             first_id: 1,
             checkpoint: String::new(),
             checkpoint_every: 1000,
@@ -288,6 +294,7 @@ struct Shared {
     ai_sample: crate::ai_search::Sampler,
     /// Rule-pack tests evaluated at parse time, fixed for the whole crawl.
     rules: Option<Arc<crate::rules::Active>>,
+    fingerprints: Option<Arc<crate::fingerprints::Fingerprints>>,
     renderer: std::sync::OnceLock<crate::render::Pool>,
     held: Mutex<Vec<(Job, Page)>>,
     in_retry_pass: AtomicBool,
@@ -468,6 +475,16 @@ pub fn start(seeds: Vec<String>, list_mode: bool, cfg: Config) -> Result<Handle,
     let stop = Arc::new(AtomicBool::new(false));
     let pause = Arc::new(AtomicBool::new(false));
     let first_id = cfg.first_id.max(1);
+    let fingerprints = if cfg.tech {
+        let fp = if cfg.fingerprints.trim().is_empty() {
+            crate::fingerprints::Fingerprints::builtin()
+        } else {
+            crate::fingerprints::Fingerprints::with_file(cfg.fingerprints.trim())?
+        };
+        Some(Arc::new(fp))
+    } else {
+        None
+    };
     let shared = Arc::new(Shared {
         include: opt_regex(&cfg.include, "Include")?,
         exclude: opt_regex(&cfg.exclude, "Exclude")?,
@@ -482,6 +499,7 @@ pub fn start(seeds: Vec<String>, list_mode: bool, cfg: Config) -> Result<Handle,
             ),
         },
         rules: crate::rules::active(),
+        fingerprints,
         delay: Duration::from_millis(cfg.delay_ms),
         cfg,
         list_mode,
@@ -1826,6 +1844,9 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
     }
     let probes = sh.rules.as_ref().map_or(&[][..], |a| &a.probes[..]);
     let data = parse_html_probed(&text, &url, probes);
+    if let Some(fp) = &sh.fingerprints {
+        page.tech = fp.detect(&page.url, &resp.headers, &text);
+    }
 
     // Error pages are parsed for reporting but their links are not followed.
     if resp.status == 200 {
@@ -1988,6 +2009,7 @@ mod tests {
             html_store: None,
             ai_sample: Default::default(),
             rules: None,
+            fingerprints: None,
             renderer: std::sync::OnceLock::new(),
             held: Mutex::new(Vec::new()),
             in_retry_pass: AtomicBool::new(false),

@@ -9,6 +9,7 @@ pub mod compare;
 pub mod crawler;
 pub mod cwv;
 pub mod entry;
+pub mod fingerprints;
 pub mod hosts;
 pub mod htmlstore;
 pub mod migrate;

@@ -973,11 +973,6 @@ fn per_site_pages_fetches_key_pages() {
         .iter()
         .position(|h| h == "From Seed")
         .expect("internal.csv must have From Seed column");
-    assert_eq!(
-        headers.last().map(String::as_str),
-        Some("From Seed"),
-        "From Seed must be the last column"
-    );
     let mut from_seed_by_url = std::collections::HashMap::new();
     for line in lines {
         let cols = parse_row(line);
@@ -1050,6 +1045,120 @@ fn per_site_pages_rejects_crawl_and_bad_regex() {
         stderr.contains("--page-match needs --per-site-pages"),
         "{stderr}"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tech_csv_lists_hits() {
+    let srv = Server::start(|b, _, _| {
+        let mut s = Site::new();
+        let body = format!(
+            r#"<!DOCTYPE html><html lang="en"><head><meta name="generator" content="WordPress 6.4.2"><title>WP Site</title><script>(function(w,d,s,l,i){{w[l]=w[l]||[];var f=d.getElementsByTagName(s)[0],j=d.createElement(s);j.src='https://www.googletagmanager.com/gtm.js?id='+i;f.parentNode.insertBefore(j,f);}})(window,document,'script','dataLayer','GTM-ABC123');</script></head><body><h1>Hello</h1><p>Test {b}</p><div id="custom-marker">ok</div></body></html>"#
+        );
+        s.insert("/".into(), html(body).header("X-Powered-By", "PHP/8.1.2"));
+        s
+    });
+
+    let dir = out_dir("tech_csv");
+    std::fs::create_dir_all(&dir).unwrap();
+    let urls_file = dir.join("urls.txt");
+    let url = srv.url("/");
+    std::fs::write(&urls_file, format!("{url}\n")).unwrap();
+
+    // Default run: writes tech.csv and Tech column in internal.csv.
+    let out1 = dir.join("out1");
+    let (code, stdout, stderr) = run(&[
+        "list",
+        urls_file.to_str().unwrap(),
+        "--out",
+        out1.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let tech_csv = std::fs::read_to_string(out1.join("tech.csv")).expect("tech.csv written");
+    let mut lines = tech_csv.lines();
+    assert_eq!(
+        lines.next(),
+        Some("url,group,id,name,category,version,evidence")
+    );
+    let rows: Vec<Vec<&str>> = lines.map(|l| l.split(',').collect()).collect();
+    let wp = rows
+        .iter()
+        .find(|r| r.get(2) == Some(&"wordpress"))
+        .expect("wordpress row");
+    assert_eq!(wp[5], "6.4.2");
+    assert!(rows.iter().any(|r| r.get(2) == Some(&"gtm")));
+    let php = rows
+        .iter()
+        .find(|r| r.get(2) == Some(&"php"))
+        .expect("php row");
+    assert_eq!(php[5], "8.1.2");
+
+    let internal = std::fs::read_to_string(out1.join("internal.csv")).unwrap();
+    let mut int_lines = internal.lines();
+    let int_header: Vec<&str> = int_lines.next().unwrap().split(',').collect();
+    assert_eq!(int_header.last().copied(), Some("Tech"));
+    let int_row = int_lines
+        .find(|l| l.starts_with(&format!("{url},")))
+        .unwrap();
+    let tech_cell = int_row.split(',').next_back().unwrap();
+    for id in ["wordpress", "gtm", "php"] {
+        assert!(
+            tech_cell.contains(id),
+            "missing {id} in Tech cell: {tech_cell}"
+        );
+    }
+
+    let run_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out1.join("run.json")).unwrap()).unwrap();
+    assert!(run_json["fingerprints"]
+        .as_str()
+        .is_some_and(|v| !v.is_empty()));
+
+    // --no-tech: writes no tech.csv.
+    let out2 = dir.join("out2");
+    let (code, stdout, stderr) = run(&[
+        "list",
+        urls_file.to_str().unwrap(),
+        "--no-tech",
+        "--out",
+        out2.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(
+        !out2.join("tech.csv").exists(),
+        "tech.csv must not be written with --no-tech"
+    );
+
+    // --fingerprints <file>: custom entry appears in tech.csv.
+    let custom_toml = dir.join("custom.toml");
+    std::fs::write(
+        &custom_toml,
+        r#"
+[[fp]]
+id = "custom-widget"
+name = "Custom Widget"
+group = "tech"
+category = "widget"
+html = ['id="custom-marker"']
+"#,
+    )
+    .unwrap();
+    let out3 = dir.join("out3");
+    let (code, stdout, stderr) = run(&[
+        "list",
+        urls_file.to_str().unwrap(),
+        "--fingerprints",
+        custom_toml.to_str().unwrap(),
+        "--out",
+        out3.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let tech3 = std::fs::read_to_string(out3.join("tech.csv")).unwrap();
+    assert!(tech3.contains(",custom-widget,"), "{tech3}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

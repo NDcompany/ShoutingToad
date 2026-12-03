@@ -88,8 +88,10 @@ const OPT_CRAWL_TAIL: &str =
     --badge <FILE>          Write an SEO health score badge (SVG)
     --rules <PATH>          Add the checks in a rule pack file, or in every .toml pack
                             in a folder (repeatable; see docs/rule-packs.md)
+    --fingerprints <FILE>  Extra technology fingerprints (TOML, see rules/fingerprints.toml); an entry with a built-in id replaces it
+    --no-tech  Skip technology detection
     --format <csv|ndjson|both>  csv (default) writes the CSV and HTML reports; ndjson writes pages.ndjson, one JSON object per URL (see docs/ndjson.md); both writes all
-    --exports <LIST>  Files to write, comma-separated: report, issues, issue_urls, internal, inlinks, outlinks, images, redirects, ai_bots, accessibility, crawl, retry_pass, robots, hosts, or all (default all; list mode over 5,000 URLs leaves out inlinks, outlinks and images)
+    --exports <LIST>  Files to write, comma-separated: report, issues, issue_urls, internal, inlinks, outlinks, images, redirects, ai_bots, accessibility, crawl, retry_pass, robots, hosts, tech, or all (default all; list mode over 5,000 URLs leaves out inlinks, outlinks and images)
     --timings  Print how long each report file took to write
     --resume                Continue a run that stopped, in the same --out folder: list mode skips URLs already in pages.ndjson; a site crawl continues from checkpoint.json
     --quiet                 Only print the summary";
@@ -108,7 +110,7 @@ const OPT_LIST: &str =
 const OUT_CRAWL: &str =
     "    crawl, list: report.html, issues.csv, issue_urls.csv, internal.csv, inlinks.csv,
         outlinks.csv, images.csv, redirects.csv, ai_bots.csv, robots.csv, hosts.csv,
-        retry_pass.csv, accessibility.html, accessibility.csv, crawl.shoutingtoad (open in the app)
+        tech.csv, retry_pass.csv, accessibility.html, accessibility.csv, crawl.shoutingtoad (open in the app)
     robots.csv: every host's robots.txt (status, rules for our user agent, sitemaps, AI bots blocked)
     hosts.csv: one row per host: pages tried and OK, the main error class and first error, rate limits, bot checks and the TLS certificate
     run.json: the version, the command, every setting, timings and error class counts
@@ -244,7 +246,7 @@ impl Format {
     }
 }
 
-const VALID_EXPORTS: [&str; 14] = [
+const VALID_EXPORTS: [&str; 15] = [
     "report",
     "issues",
     "issue_urls",
@@ -259,6 +261,7 @@ const VALID_EXPORTS: [&str; 14] = [
     "retry_pass",
     "robots",
     "hosts",
+    "tech",
 ];
 
 fn parse_exports(raw: &str) -> Result<std::collections::HashSet<String>, String> {
@@ -301,6 +304,7 @@ fn export_key(filename: &str) -> &'static str {
         "retry_pass.csv" => "retry_pass",
         "robots.csv" => "robots",
         "hosts.csv" => "hosts",
+        "tech.csv" => "tech",
         _ => unreachable!("unknown export file {filename}"),
     }
 }
@@ -397,6 +401,8 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
             "--fail-on" => fail_on = Some(compare::parse_level(&val("--fail-on")?)?),
             "--fail-on-check" => fail_check_ids.push(val("--fail-on-check")?),
             "--rules" => rule_paths.push(PathBuf::from(val("--rules")?)),
+            "--fingerprints" => cfg.fingerprints = val("--fingerprints")?,
+            "--no-tech" => cfg.tech = false,
             s if gate.option(s, &mut val)? => {}
             s if s.starts_with("--") => return Err(format!("unknown option '{s}'")),
             s => target = Some(s.to_string()),
@@ -554,6 +560,17 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
     }
     let started_at = chrono::Local::now().to_rfc3339();
     let version = env!("CARGO_PKG_VERSION");
+    let fp_version = if !cfg.tech {
+        "off".to_string()
+    } else if cfg.fingerprints.trim().is_empty() {
+        crate::fingerprints::Fingerprints::builtin()
+            .version()
+            .to_string()
+    } else {
+        crate::fingerprints::Fingerprints::with_file(cfg.fingerprints.trim())?
+            .version()
+            .to_string()
+    };
     if !quiet {
         let compact_settings = serde_json::to_string(&settings)
             .map_err(|e| format!("could not serialize settings: {e}"))?;
@@ -564,6 +581,7 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
     }
     let mut run_json = serde_json::json!({
         "shoutingtoad": version,
+        "fingerprints": fp_version,
         "command": command,
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
@@ -796,6 +814,12 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
         exports.push((
             "hosts.csv",
             Box::new(move || report::hosts_csv_to(file("hosts.csv")?, c).map(drop)),
+        ));
+    }
+    if c.pages.iter().any(|p| !p.tech.is_empty()) {
+        exports.push((
+            "tech.csv",
+            Box::new(move || report::tech_csv_to(file("tech.csv")?, c).map(drop)),
         ));
     }
     let exports_filter = match exports_filter {
