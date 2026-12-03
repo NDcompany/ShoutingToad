@@ -1,5 +1,8 @@
 //! Multi-threaded spider. Fetches URLs, parses HTML and streams [`Page`]s out.
 
+use crate::backend::{
+    FetchBackend, FetchRequest, FetchResponse, LiveBackend, ACCEPT_HTML, HTML_LIMIT,
+};
 use crate::hosts::{host_key, HostTable};
 use crate::model::{Page, RobotsInfo, RobotsRow, SiteInfo, SitemapInfo, Source};
 use crate::parse::{decode_body, parse_html_probed};
@@ -23,7 +26,6 @@ pub const DEFAULT_UA: &str = concat!(
 
 pub const DEFAULT_PAGE_MATCH: &str = "price|pricing|prices|rates|tarief|tarieven|preise|preis|prix|tarifs|precios|prezzi|book|booking|appointment|reserv|contact|about|team|services|menu";
 
-const HTML_LIMIT: usize = 15 * 1024 * 1024;
 const RESOURCE_LIMIT: usize = 25 * 1024 * 1024;
 const MAX_SITEMAPS: usize = 200;
 const MAX_REDIRECTS: u8 = 10;
@@ -270,18 +272,18 @@ impl Queue {
 struct Shared {
     cfg: Config,
     list_mode: bool,
-    client: reqwest::blocking::Client,
+    backend: Box<dyn FetchBackend>,
     queue: Mutex<Queue>,
     cv: Condvar,
     stop: Arc<AtomicBool>,
     pause: Arc<AtomicBool>,
-    hosts: HostTable,
+    hosts: Arc<HostTable>,
     delay: Duration,
     ids: AtomicUsize,
     crawled: AtomicUsize,
     robots: Mutex<HashMap<String, Option<Arc<Robots>>>>,
     robots_rows: Mutex<HashMap<String, RobotsRow>>,
-    tls: Mutex<HashMap<String, crate::tls::TlsCert>>,
+    tls: Arc<Mutex<HashMap<String, crate::tls::TlsCert>>>,
     /// Grows when the start URL redirects to its www / non-www twin.
     internal_hosts: std::sync::RwLock<HashSet<String>>,
     root_domain: String,
@@ -485,6 +487,10 @@ pub fn start(seeds: Vec<String>, list_mode: bool, cfg: Config) -> Result<Handle,
     } else {
         None
     };
+    let delay = Duration::from_millis(cfg.delay_ms);
+    let backend = LiveBackend::new(client, cfg.timeout_secs, delay, stop.clone());
+    let hosts = backend.hosts.clone();
+    let tls = backend.tls.clone();
     let shared = Arc::new(Shared {
         include: opt_regex(&cfg.include, "Include")?,
         exclude: opt_regex(&cfg.exclude, "Exclude")?,
@@ -500,10 +506,10 @@ pub fn start(seeds: Vec<String>, list_mode: bool, cfg: Config) -> Result<Handle,
         },
         rules: crate::rules::active(),
         fingerprints,
-        delay: Duration::from_millis(cfg.delay_ms),
+        delay,
         cfg,
         list_mode,
-        client,
+        backend: Box::new(backend),
         queue: Mutex::new(Queue {
             jobs: VecDeque::new(),
             delayed: BinaryHeap::new(),
@@ -516,12 +522,12 @@ pub fn start(seeds: Vec<String>, list_mode: bool, cfg: Config) -> Result<Handle,
         cv: Condvar::new(),
         stop: stop.clone(),
         pause: pause.clone(),
-        hosts: HostTable::default(),
+        hosts,
         ids: AtomicUsize::new(first_id),
         crawled: AtomicUsize::new(0),
         robots: Mutex::new(HashMap::new()),
         robots_rows: Mutex::new(HashMap::new()),
-        tls: Mutex::new(HashMap::new()),
+        tls,
         internal_hosts: std::sync::RwLock::new(internal_hosts),
         root_domain,
         ai_sample: Default::default(),
@@ -1116,18 +1122,8 @@ fn throttle(sh: &Shared, url: &str) {
     }
 }
 
-struct Response {
-    status: u16,
-    reason: String,
-    headers: Vec<(String, String)>,
-    version: String,
-    elapsed_ms: u64,
-    body: Vec<u8>,
-    transfer: usize,
-    encoding: String,
-}
+type Response = FetchResponse;
 
-const ACCEPT_HTML: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
 /// Browser image Accept header: CDNs (Shopify, Cloudflare, imgix…) negotiate
 /// WebP/AVIF from it, so sizes and formats match what visitors receive.
 const ACCEPT_IMAGE: &str = "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8";
@@ -1175,176 +1171,13 @@ fn fetch_once(
     accept: &str,
     user_agent: Option<&str>,
 ) -> Result<Response, crate::net::FetchError> {
-    throttle(sh, url);
-    let t0 = Instant::now();
-    let req = if head {
-        sh.client.head(url)
-    } else {
-        sh.client.get(url)
-    };
-    let req = match user_agent {
-        Some(ua) => req.header("User-Agent", ua),
-        None => req,
-    };
-    let resp = req
-        .header("Accept", accept)
-        .header("Accept-Encoding", "gzip, deflate, br")
-        .send()
-        .map_err(|e| crate::net::FetchError {
-            class: crate::net::classify(&e),
-            msg: describe_error(e),
-        })?;
-    let status = resp.status();
-    let host = host_key(url);
-    if status.as_u16() != 429 {
-        sh.hosts.ok(&host);
-    }
-    if url
-        .get(..8)
-        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
-        && !host.is_empty()
-        && !sh.tls.lock().unwrap().contains_key(&host)
-    {
-        if let Some(der) = resp
-            .extensions()
-            .get::<reqwest::tls::TlsInfo>()
-            .and_then(|t| t.peer_certificate())
-        {
-            if let Some(mut cert) = crate::tls::parse_cert(der) {
-                cert.host = host.clone();
-                sh.tls.lock().unwrap().entry(host).or_insert(cert);
-            }
-        }
-    }
-    let headers: Vec<(String, String)> = resp
-        .headers()
-        .iter()
-        .map(|(k, v)| {
-            (
-                k.as_str().to_string(),
-                String::from_utf8_lossy(v.as_bytes()).into_owned(),
-            )
-        })
-        .collect();
-    let version = format!("{:?}", resp.version());
-    let encoding = resp
-        .headers()
-        .get("content-encoding")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let mut raw = Vec::new();
-    if !head {
-        // reqwest's blocking timeout is per read, so a server dripping a byte every few seconds
-        // would hold this worker forever: enforce the timeout over the whole body, and stop.
-        let deadline = t0 + Duration::from_secs(sh.cfg.timeout_secs.max(1));
-        let mut body = resp.take(limit as u64);
-        let mut buf = [0u8; 16 * 1024];
-        loop {
-            if sh.stop.load(Ordering::Relaxed) {
-                return Err(crate::net::FetchError {
-                    msg: "Stopped".into(),
-                    class: crate::net::ErrorClass::Other,
-                });
-            }
-            if Instant::now() > deadline {
-                return Err(crate::net::FetchError {
-                    msg: format!(
-                        "Timeout: the body took longer than {}s to download",
-                        sh.cfg.timeout_secs.max(1)
-                    ),
-                    class: crate::net::ErrorClass::Timeout,
-                });
-            }
-            match body.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => raw.extend_from_slice(&buf[..n]),
-            }
-        }
-    }
-    let elapsed_ms = t0.elapsed().as_millis() as u64;
-    let transfer = raw.len();
-    let body = decompress(&encoding, raw, limit);
-    Ok(Response {
-        status: status.as_u16(),
-        reason: status.canonical_reason().unwrap_or("").to_string(),
-        headers,
-        version,
-        elapsed_ms,
-        body,
-        transfer,
-        encoding,
+    sh.backend.fetch(&FetchRequest {
+        url,
+        head,
+        limit,
+        accept,
+        user_agent,
     })
-}
-
-fn decompress(encoding: &str, raw: Vec<u8>, limit: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    let ok = match encoding {
-        "gzip" | "x-gzip" => flate2::read::GzDecoder::new(&raw[..])
-            .take(limit as u64)
-            .read_to_end(&mut out)
-            .is_ok(),
-        "deflate" => {
-            flate2::read::ZlibDecoder::new(&raw[..])
-                .take(limit as u64)
-                .read_to_end(&mut out)
-                .is_ok()
-                || {
-                    out.clear();
-                    flate2::read::DeflateDecoder::new(&raw[..])
-                        .take(limit as u64)
-                        .read_to_end(&mut out)
-                        .is_ok()
-                }
-        }
-        "br" => brotli_decompressor::Decompressor::new(&raw[..], 4096)
-            .take(limit as u64)
-            .read_to_end(&mut out)
-            .is_ok(),
-        _ => return raw,
-    };
-    if ok {
-        out
-    } else {
-        raw
-    }
-}
-
-fn describe_error(e: reqwest::Error) -> String {
-    use std::error::Error;
-    // rustls reports handshake failures as io::ErrorKind::InvalidData inside the connect error.
-    // The io errors nest through get_ref(), not source().
-    let tls = std::iter::successors(e.source(), |&s| s.source()).any(|s| {
-        let mut io = s.downcast_ref::<std::io::Error>();
-        while let Some(i) = io {
-            if i.kind() == std::io::ErrorKind::InvalidData {
-                return true;
-            }
-            io = i.get_ref().and_then(|r| r.downcast_ref::<std::io::Error>());
-        }
-        false
-    });
-    let mut msg = if e.is_timeout() {
-        "Timeout".to_string()
-    } else if e.is_connect() && tls {
-        "SSL/TLS error".to_string()
-    } else if e.is_connect() {
-        "Connection failed".to_string()
-    } else {
-        "Request failed".to_string()
-    };
-    let mut src = e.source();
-    let mut detail = String::new();
-    while let Some(s) = src {
-        detail = s.to_string();
-        src = s.source();
-    }
-    if !detail.is_empty() {
-        msg.push_str(": ");
-        msg.push_str(&detail);
-    }
-    msg
 }
 
 fn robots_for(sh: &Shared, url: &Url) -> Option<Arc<Robots>> {
@@ -1977,13 +1810,22 @@ mod tests {
             set.insert(site_host(h));
         }
         let root_domain = hosts.first().map(|h| site_host(h)).unwrap_or_default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let backend = LiveBackend::new(
+            reqwest::blocking::Client::new(),
+            20,
+            Duration::ZERO,
+            stop.clone(),
+        );
+        let hosts = backend.hosts.clone();
+        let tls = backend.tls.clone();
         Shared {
             cfg: Config {
                 crawl_subdomains,
                 ..Default::default()
             },
             list_mode: false,
-            client: reqwest::blocking::Client::new(),
+            backend: Box::new(backend),
             queue: Mutex::new(Queue {
                 jobs: VecDeque::new(),
                 delayed: BinaryHeap::new(),
@@ -1994,15 +1836,15 @@ mod tests {
                 active: 0,
             }),
             cv: Condvar::new(),
-            stop: Arc::new(AtomicBool::new(false)),
+            stop,
             pause: Arc::new(AtomicBool::new(false)),
-            hosts: HostTable::default(),
+            hosts,
             delay: Duration::ZERO,
             ids: AtomicUsize::new(1),
             crawled: AtomicUsize::new(0),
             robots: Mutex::new(HashMap::new()),
             robots_rows: Mutex::new(HashMap::new()),
-            tls: Mutex::new(HashMap::new()),
+            tls,
             internal_hosts: std::sync::RwLock::new(set),
             root_domain,
             include: None,

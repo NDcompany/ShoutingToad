@@ -3,6 +3,7 @@ pub mod ai;
 pub mod ai_search;
 pub mod app;
 pub mod audit;
+pub mod backend;
 pub mod checks;
 pub mod cli;
 pub mod compare;
