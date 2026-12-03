@@ -4,7 +4,10 @@
 //! paced politely by [`pace::Pacer`].
 
 pub mod cdx;
+pub mod cli;
+pub mod download;
 pub mod pace;
+pub mod paths;
 pub mod wayback;
 
 use std::fmt;

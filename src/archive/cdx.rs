@@ -35,9 +35,20 @@ pub struct Capture {
 }
 
 impl Capture {
+    /// Archive playback URL with the given modifier (`"id_"` for raw, `"if_"` for rewritten).
+    pub fn raw_url_with(&self, modifier: &str) -> String {
+        format!(
+            "{}/web/{}{}/{}",
+            base_url(),
+            self.timestamp,
+            modifier,
+            self.original
+        )
+    }
+
     /// Raw archive playback URL (`<base>/web/<timestamp>id_/<original>`).
     pub fn raw_url(&self) -> String {
-        format!("{}/web/{}id_/{}", base_url(), self.timestamp, self.original)
+        self.raw_url_with("id_")
     }
 }
 

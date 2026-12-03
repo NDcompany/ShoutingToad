@@ -3,8 +3,8 @@
 use crate::archive::cdx::{sleep_backoff, Capture, CdxClient, CdxQuery, MatchType, StatusFilter};
 use crate::archive::pace::{ArchivePacers, Verdict};
 use crate::archive::{base_url, ArchiveError};
-use crate::backend::{decompress, describe_error, FetchBackend, FetchRequest, FetchResponse};
-use crate::net::{classify, classify_chain, ErrorClass, FetchError};
+use crate::backend::{decompress, FetchBackend, FetchRequest, FetchResponse};
+use crate::net::{ErrorClass, FetchError};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,7 +20,149 @@ pub const ARCHIVE_TIMESTAMP_HEADER: &str = "x-shoutingtoad-archive-timestamp";
 /// Response header carrying the raw Wayback Machine `id_` playback URL.
 pub const ARCHIVE_URL_HEADER: &str = "x-shoutingtoad-archive-url";
 
-const MAX_TRANSIENT_RETRIES: usize = 3;
+const MAX_TRANSIENT_RETRIES: u32 = 3;
+
+/// Raw capture response returned by [`fetch_capture`].
+#[derive(Clone, Debug)]
+pub struct RawCapture {
+    /// HTTP status code returned by the archive server.
+    pub status: u16,
+    /// Response headers with `x-archive-orig-*` mapped back to plain names.
+    pub headers: Vec<(String, String)>,
+    /// Decompressed response body (capped at the requested byte limit).
+    pub body: Vec<u8>,
+}
+
+/// Fetch one Wayback capture URL with pacing, 429 pause, 5xx/network retries
+/// and redirects disabled.
+///
+/// `url` may be a full HTTP(S) URL or a path relative to `base`.
+pub fn fetch_capture(
+    client: &reqwest::blocking::Client,
+    pacers: &ArchivePacers,
+    stop: &AtomicBool,
+    base: &str,
+    url: &str,
+    limit: usize,
+    retries: u32,
+) -> Result<RawCapture, ArchiveError> {
+    let target = if url.starts_with("http://") || url.starts_with("https://") {
+        url.to_string()
+    } else {
+        format!(
+            "{}/{}",
+            base.trim_end_matches('/'),
+            url.trim_start_matches('/')
+        )
+    };
+    let mut transient_attempts = 0u32;
+    loop {
+        let _slot = pacers.captures.acquire(stop)?;
+
+        let resp = match client
+            .get(&target)
+            .header("Accept-Encoding", "gzip, deflate, br")
+            .send()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                drop(_slot);
+                if stop.load(Ordering::Relaxed) {
+                    return Err(ArchiveError::Stopped);
+                }
+                if transient_attempts >= retries {
+                    return Err(ArchiveError::Network(e.to_string()));
+                }
+                sleep_backoff(transient_attempts as usize, stop)?;
+                transient_attempts += 1;
+                continue;
+            }
+        };
+
+        let code = resp.status().as_u16();
+        let retry_after = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok());
+
+        if code == 429 {
+            drop(resp);
+            drop(_slot);
+            match pacers.captures.report(429, retry_after) {
+                Verdict::Paused(_) | Verdict::Ok => continue,
+                Verdict::GiveUp => return Err(ArchiveError::RateLimited),
+            }
+        }
+
+        if (500..=599).contains(&code) {
+            let _ = pacers.captures.report(code, None);
+            drop(resp);
+            drop(_slot);
+            if transient_attempts >= retries {
+                return Err(ArchiveError::Http(code));
+            }
+            sleep_backoff(transient_attempts as usize, stop)?;
+            transient_attempts += 1;
+            continue;
+        }
+
+        let _ = pacers.captures.report(code, None);
+        let raw_headers: Vec<(String, String)> = resp
+            .headers()
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.as_str().to_string(),
+                    String::from_utf8_lossy(v.as_bytes()).into_owned(),
+                )
+            })
+            .collect();
+        let encoding = resp
+            .headers()
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+
+        let mut raw = Vec::new();
+        let mut limited = resp.take(limit as u64);
+        let mut buf = [0u8; 16 * 1024];
+        let mut read_err = None;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Err(ArchiveError::Stopped);
+            }
+            match limited.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+                Err(e) => {
+                    read_err = Some(e);
+                    break;
+                }
+            }
+        }
+        drop(_slot);
+
+        if let Some(e) = read_err {
+            if transient_attempts >= retries {
+                return Err(ArchiveError::Network(e.to_string()));
+            }
+            sleep_backoff(transient_attempts as usize, stop)?;
+            transient_attempts += 1;
+            continue;
+        }
+
+        let body = decompress(&encoding, raw, limit);
+        let headers = map_archive_headers(&raw_headers);
+        return Ok(RawCapture {
+            status: code,
+            headers,
+            body,
+        });
+    }
+}
 
 /// [`FetchBackend`] that replays URLs from the Wayback Machine nearest a target date.
 ///
@@ -98,148 +240,6 @@ impl WaybackBackend {
             .insert(url.to_string(), cap.clone());
         Ok(cap)
     }
-
-    fn fetch_capture(
-        &self,
-        archive_url: &str,
-        timestamp: &str,
-        req: &FetchRequest,
-        t0: Instant,
-    ) -> Result<FetchResponse, FetchError> {
-        let mut transient_attempts = 0usize;
-        loop {
-            let _slot = self
-                .pacers
-                .captures
-                .acquire(&self.stop)
-                .map_err(archive_err_to_fetch)?;
-
-            let mut builder = self
-                .client
-                .get(archive_url)
-                .header("Accept", req.accept)
-                .header("Accept-Encoding", "gzip, deflate, br");
-            if let Some(ua) = req.user_agent {
-                builder = builder.header("User-Agent", ua);
-            }
-
-            let resp = match builder.send() {
-                Ok(r) => r,
-                Err(e) => {
-                    drop(_slot);
-                    if self.stop.load(Ordering::Relaxed) {
-                        return Err(stopped_err());
-                    }
-                    if transient_attempts >= MAX_TRANSIENT_RETRIES {
-                        return Err(FetchError {
-                            class: classify(&e),
-                            msg: describe_error(e),
-                        });
-                    }
-                    sleep_backoff(transient_attempts, &self.stop).map_err(archive_err_to_fetch)?;
-                    transient_attempts += 1;
-                    continue;
-                }
-            };
-
-            let status = resp.status();
-            let code = status.as_u16();
-            let retry_after = resp
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.trim().parse::<u64>().ok());
-
-            if code == 429 {
-                drop(resp);
-                drop(_slot);
-                match self.pacers.captures.report(429, retry_after) {
-                    Verdict::Paused(_) | Verdict::Ok => continue,
-                    Verdict::GiveUp => return Err(rate_limit_err()),
-                }
-            }
-
-            if (500..=599).contains(&code) {
-                let _ = self.pacers.captures.report(code, None);
-                drop(resp);
-                drop(_slot);
-                if transient_attempts >= MAX_TRANSIENT_RETRIES {
-                    return Err(FetchError {
-                        msg: format!("archive server returned HTTP {code}"),
-                        class: ErrorClass::Http,
-                    });
-                }
-                sleep_backoff(transient_attempts, &self.stop).map_err(archive_err_to_fetch)?;
-                transient_attempts += 1;
-                continue;
-            }
-
-            let _ = self.pacers.captures.report(code, None);
-            let version = format!("{:?}", resp.version());
-            let raw_headers: Vec<(String, String)> = resp
-                .headers()
-                .iter()
-                .map(|(k, v)| {
-                    (
-                        k.as_str().to_string(),
-                        String::from_utf8_lossy(v.as_bytes()).into_owned(),
-                    )
-                })
-                .collect();
-            let encoding = resp
-                .headers()
-                .get("content-encoding")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-
-            let mut raw = Vec::new();
-            let mut limited = resp.take(req.limit as u64);
-            let mut buf = [0u8; 16 * 1024];
-            let mut read_err = None;
-            loop {
-                if self.stop.load(Ordering::Relaxed) {
-                    return Err(stopped_err());
-                }
-                match limited.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => raw.extend_from_slice(&buf[..n]),
-                    Err(e) => {
-                        read_err = Some(e);
-                        break;
-                    }
-                }
-            }
-            drop(_slot);
-
-            if let Some(e) = read_err {
-                if transient_attempts >= MAX_TRANSIENT_RETRIES {
-                    return Err(FetchError {
-                        class: classify_chain(&e),
-                        msg: e.to_string(),
-                    });
-                }
-                sleep_backoff(transient_attempts, &self.stop).map_err(archive_err_to_fetch)?;
-                transient_attempts += 1;
-                continue;
-            }
-
-            let transfer = raw.len();
-            let body = decompress(&encoding, raw, req.limit);
-            let headers = map_archive_headers(&raw_headers, timestamp, archive_url);
-            return Ok(FetchResponse {
-                status: code,
-                reason: status.canonical_reason().unwrap_or("").to_string(),
-                headers,
-                version,
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-                body,
-                transfer,
-                encoding,
-            });
-        }
-    }
 }
 
 impl FetchBackend for WaybackBackend {
@@ -286,7 +286,41 @@ impl FetchBackend for WaybackBackend {
             });
         }
 
-        self.fetch_capture(&archive_url, &cap.timestamp, req, t0)
+        let raw = fetch_capture(
+            &self.client,
+            &self.pacers,
+            &self.stop,
+            &self.base,
+            &archive_url,
+            req.limit,
+            MAX_TRANSIENT_RETRIES,
+        )
+        .map_err(archive_err_to_fetch)?;
+        let mut headers = raw.headers;
+        headers.retain(|(k, _)| {
+            !k.eq_ignore_ascii_case(SOURCE_HEADER)
+                && !k.eq_ignore_ascii_case(ARCHIVE_TIMESTAMP_HEADER)
+                && !k.eq_ignore_ascii_case(ARCHIVE_URL_HEADER)
+        });
+        headers.push((SOURCE_HEADER.to_string(), "wayback".to_string()));
+        headers.push((ARCHIVE_TIMESTAMP_HEADER.to_string(), cap.timestamp));
+        headers.push((ARCHIVE_URL_HEADER.to_string(), archive_url));
+        let reason = reqwest::StatusCode::from_u16(raw.status)
+            .ok()
+            .and_then(|s| s.canonical_reason())
+            .unwrap_or("")
+            .to_string();
+        let transfer = raw.body.len();
+        Ok(FetchResponse {
+            status: raw.status,
+            reason,
+            headers,
+            version: String::new(),
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            body: raw.body,
+            transfer,
+            encoding: String::new(),
+        })
     }
 }
 
@@ -340,11 +374,7 @@ fn archive_err_to_fetch(err: ArchiveError) -> FetchError {
     }
 }
 
-fn map_archive_headers(
-    raw: &[(String, String)],
-    ts: &str,
-    archive_url: &str,
-) -> Vec<(String, String)> {
+fn map_archive_headers(raw: &[(String, String)]) -> Vec<(String, String)> {
     let mut mapped = Vec::new();
     let mut overridden = HashSet::new();
     for (k, v) in raw {
@@ -356,9 +386,6 @@ fn map_archive_headers(
             }
         }
     }
-    overridden.insert(SOURCE_HEADER.to_string());
-    overridden.insert(ARCHIVE_TIMESTAMP_HEADER.to_string());
-    overridden.insert(ARCHIVE_URL_HEADER.to_string());
     for (k, v) in raw {
         let lower = k.to_ascii_lowercase();
         if lower.starts_with("x-archive-") {
@@ -372,9 +399,6 @@ fn map_archive_headers(
         }
         mapped.push((k.clone(), v.clone()));
     }
-    mapped.push((SOURCE_HEADER.to_string(), "wayback".to_string()));
-    mapped.push((ARCHIVE_TIMESTAMP_HEADER.to_string(), ts.to_string()));
-    mapped.push((ARCHIVE_URL_HEADER.to_string(), archive_url.to_string()));
     mapped
 }
 

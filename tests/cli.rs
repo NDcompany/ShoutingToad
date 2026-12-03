@@ -1663,3 +1663,218 @@ fn wayback_list_mode_with_mock() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wayback_download_writes_mirror() {
+    let url1 = "https://example.com/";
+    let url2 = "https://example.com/about";
+    let ts1 = "20230101120000";
+    let ts2 = "20230201120000";
+    let cdx_body = format!(
+        r#"[
+            ["urlkey","timestamp","original","mimetype","statuscode","digest","length"],
+            ["com,example)/","{ts1}","{url1}","text/html","200","D1","120"],
+            ["com,example)/about","{ts2}","{url2}","text/html","200","D2","130"]
+        ]"#
+    );
+    let srv = Server::start(move |_, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/cdx/search/cdx".into(),
+            Route::new(200, "application/json", cdx_body),
+        );
+        s.insert(
+            format!("/web/{ts1}id_/{url1}"),
+            Doc::good("https://example.com", "/", "Archived Home")
+                .route()
+                .header("X-Archive-Orig-Content-Type", "text/html; charset=utf-8"),
+        );
+        s.insert(
+            format!("/web/{ts2}id_/{url2}"),
+            Doc::good("https://example.com", "/about", "Archived About")
+                .route()
+                .header("X-Archive-Orig-Content-Type", "text/html; charset=utf-8"),
+        );
+        s
+    });
+
+    let dir = out_dir("wayback_dl_mirror");
+    let (code, stdout, stderr) = run_env(
+        &[
+            "wayback",
+            "download",
+            "https://example.com/",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--cdx-rate",
+            "40",
+            "--capture-rate",
+            "240",
+        ],
+        &[("SHOUTINGTOAD_ARCHIVE_BASE", &srv.base)],
+    );
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(dir.join("example.com/index.html").is_file());
+    assert!(dir.join("example.com/about/index.html").is_file());
+    assert!(dir.join("index.csv").is_file());
+    assert!(dir.join("captures.csv").is_file());
+    assert!(dir.join("run.json").is_file());
+    assert!(!dir.join(".wayback-state.json").exists());
+
+    let run_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("run.json")).unwrap()).unwrap();
+    assert_eq!(run_json["unit"], "wayback download");
+    assert_eq!(run_json["summary"]["downloaded"], 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wayback_download_dry_run() {
+    let cdx_body = r#"[
+        ["urlkey","timestamp","original","mimetype","statuscode","digest","length"],
+        ["com,example)/","20230101120000","https://example.com/","text/html","200","D1","100"],
+        ["com,example)/a","20230201120000","https://example.com/a","text/html","200","D2","250"]
+    ]"#;
+    let srv = Server::start(move |_, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/cdx/search/cdx".into(),
+            Route::new(200, "application/json", cdx_body),
+        );
+        s
+    });
+
+    let dir = out_dir("wayback_dl_dry");
+    let (code, stdout, stderr) = run_env(
+        &[
+            "wayback",
+            "download",
+            "https://example.com/",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--dry-run",
+        ],
+        &[("SHOUTINGTOAD_ARCHIVE_BASE", &srv.base)],
+    );
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(!dir.exists(), "dry-run must not write files");
+    assert!(
+        stderr.contains("2 listed, 2 selected (350 bytes"),
+        "{stderr}"
+    );
+    assert_eq!(srv.request_count(), 1);
+}
+
+#[test]
+fn wayback_download_bad_regex_exits_1() {
+    let (code, _, stderr) = run(&["wayback", "download", "https://example.com/", "--only", "("]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("--only"), "{stderr}");
+
+    let (code, _, stderr) = run(&[
+        "wayback",
+        "download",
+        "https://example.com/",
+        "--exclude",
+        "/[/",
+    ]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("--exclude"), "{stderr}");
+
+    let (code, stdout, _) = run(&["wayback", "download", "--help"]);
+    assert_eq!(code, 0);
+    assert!(stdout.contains("one reader"), "{stdout}");
+    assert!(stdout.contains("Ctrl+C is safe"), "{stdout}");
+    assert!(stdout.contains("original bytes"), "{stdout}");
+    assert!(stdout.contains("sites you may ask about"), "{stdout}");
+}
+
+#[test]
+fn from_store_replays_a_download() {
+    let url1 = "https://example.com/";
+    let url2 = "https://example.com/about";
+    let ts1 = "20230101120000";
+    let ts2 = "20230201120000";
+    let cdx_body = format!(
+        r#"[
+            ["urlkey","timestamp","original","mimetype","statuscode","digest","length"],
+            ["com,example)/","{ts1}","{url1}","text/html","200","D1","120"],
+            ["com,example)/about","{ts2}","{url2}","text/html","200","D2","130"]
+        ]"#
+    );
+    let srv = Server::start(move |_, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/cdx/search/cdx".into(),
+            Route::new(200, "application/json", cdx_body),
+        );
+        s.insert(
+            format!("/web/{ts1}id_/{url1}"),
+            Doc::good("https://example.com", "/", "Archived Home")
+                .route()
+                .header("X-Archive-Orig-Content-Type", "text/html; charset=utf-8"),
+        );
+        s.insert(
+            format!("/web/{ts2}id_/{url2}"),
+            Doc::good("https://example.com", "/about", "Archived About")
+                .route()
+                .header("X-Archive-Orig-Content-Type", "text/html; charset=utf-8"),
+        );
+        s
+    });
+
+    let root = out_dir("from_store_dl");
+    let dl_dir = root.join("mirror");
+    let (code, stdout, stderr) = run_env(
+        &[
+            "wayback",
+            "download",
+            "https://example.com/",
+            "--dir",
+            dl_dir.to_str().unwrap(),
+            "--cdx-rate",
+            "40",
+            "--capture-rate",
+            "240",
+            "--quiet",
+        ],
+        &[("SHOUTINGTOAD_ARCHIVE_BASE", &srv.base)],
+    );
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let reqs_after_dl = srv.request_count();
+
+    let urls_file = root.join("urls.txt");
+    std::fs::write(&urls_file, format!("{url1}\n{url2}\n")).unwrap();
+    let audit_out = root.join("audit");
+    let (code, stdout, stderr) = run(&[
+        "list",
+        urls_file.to_str().unwrap(),
+        "--from-store",
+        dl_dir.to_str().unwrap(),
+        "--out",
+        audit_out.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert_eq!(srv.request_count(), reqs_after_dl);
+
+    let internal = std::fs::read_to_string(audit_out.join("internal.csv")).unwrap();
+    let mut lines = internal.lines();
+    let header: Vec<&str> = lines.next().unwrap().split(',').collect();
+    let status_col = header
+        .iter()
+        .position(|&h| h == "Status Code")
+        .expect("Status Code column");
+    for u in [url1, url2] {
+        let row: Vec<&str> = lines
+            .clone()
+            .find(|l| l.starts_with(&format!("{u},")))
+            .unwrap_or_else(|| panic!("missing {u} in internal.csv:\n{internal}"))
+            .split(',')
+            .collect();
+        assert_eq!(row[status_col], "200", "{u}");
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}

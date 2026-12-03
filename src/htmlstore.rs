@@ -101,11 +101,16 @@ impl Store {
     }
 }
 
-/// Reads a saved page back (decompressed).
+/// Reads a saved page back (decompressed when gzipped, or as-is otherwise).
 pub fn load(dir: &Path, file: &str) -> io::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    GzDecoder::new(fs::File::open(dir.join(file))?).read_to_end(&mut out)?;
-    Ok(out)
+    let path = dir.join(file);
+    if file.ends_with(".gz") {
+        let mut out = Vec::new();
+        GzDecoder::new(fs::File::open(path)?).read_to_end(&mut out)?;
+        Ok(out)
+    } else {
+        fs::read(path)
+    }
 }
 
 /// `shouting-toad reextract <DIR> --extract <REGEX> [--search <REGEX>] [--extract-max <N>] --out <FILE.csv>`

@@ -222,6 +222,18 @@ impl ArchivePacers {
             captures: Arc::new(Pacer::new("captures", captures, 240).with_pause_floor(floor)),
         }
     }
+
+    /// Set the number of concurrent capture readers allowed (clamped to `1..=2`).
+    pub fn with_capture_readers(mut self, readers: usize) -> Self {
+        let rate = self.captures.per_minute();
+        let floor = env_pause_floor();
+        self.captures = Arc::new(
+            Pacer::new("captures", rate, 240)
+                .with_pause_floor(floor)
+                .with_readers(readers),
+        );
+        self
+    }
 }
 
 #[cfg(test)]
