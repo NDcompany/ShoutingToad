@@ -43,7 +43,8 @@ const USAGE_WAYBACK: &str = "    shouting-toad wayback list <URL> [OPTIONS]
     shouting-toad wayback download <URL> [OPTIONS]
                                           Download archived files for a URL or site
     shouting-toad wayback history <URL> [OPTIONS]
-                                          Summarise captures by URL and year from the index";
+                                          Summarise captures by URL and year from the index
+    shouting-toad wayback relink <DIR>    Rewrite links in a mirror folder for offline browsing";
 const USAGE_META: &str = "    shouting-toad --version | --help";
 
 const OPT_OUT: &str = "    --out <DIR>             Output folder (default: shoutingtoad-report)";
@@ -180,7 +181,7 @@ fn help_text(cmd: Option<&str>) -> String {
         Some("checks") => format!("USAGE:\n{USAGE_CHECKS}\n\n{EXIT_CODES}"),
         Some("rules") => format!("USAGE:\n{USAGE_RULES}\n\n{EXIT_CODES}"),
         Some("wayback") => format!(
-            "USAGE:\n{USAGE_WAYBACK}\n\nSUBCOMMANDS:\n    list        List Wayback Machine captures for a URL or site\n    download    Download archived files for a URL or site\n    history     Summarise captures by URL and year from the index\n\nRun `shouting-toad wayback <SUBCOMMAND> --help` for options.\n\nPACING:\n    Sends one request at a time (one reader at a time), at 20 CDX requests per\n    minute by default (ceiling 40). Pauses on HTTP 429 and stops with exit\n    code 4 after 3 consecutive 429s.\n    Requesting a full site or domain list is only for sites you may ask about.\n\n{EXIT_CODES}"
+            "USAGE:\n{USAGE_WAYBACK}\n\nSUBCOMMANDS:\n    list        List Wayback Machine captures for a URL or site\n    download    Download archived files for a URL or site\n    history     Summarise captures by URL and year from the index\n    relink      Rewrite links in a downloaded mirror for offline browsing\n\nRun `shouting-toad wayback <SUBCOMMAND> --help` for options.\n\nPACING:\n    Sends one request at a time (one reader at a time), at 20 CDX requests per\n    minute by default (ceiling 40). Pauses on HTTP 429 and stops with exit\n    code 4 after 3 consecutive 429s.\n    Requesting a full site or domain list is only for sites you may ask about.\n\n{EXIT_CODES}"
         ),
         Some("wayback list") => format!(
             "USAGE:\n{USAGE_WAYBACK}\n\nOPTIONS:\n    --match <MODE>          exact (default), prefix, host or domain\n    --from <TS>             Start timestamp (1 to 14 digits, inclusive)\n    --to <TS>               End timestamp (1 to 14 digits, inclusive)\n    --all                   Include all HTTP statuses, not only 200\n    --changes-only          Drop consecutive captures with the same digest\n    --newest                Keep only the newest capture per URL\n    --at <TS>               Keep the newest capture at or before TS per URL\n    --limit <N>             Stop after N captures\n    --page-size <N>         Rows per CDX request (default: 5000)\n    --json                  Write JSON lines instead of CSV\n    --out <FILE>            Output file (default: stdout)\n    --cdx-rate <N>          CDX requests per minute (default: 20, ceiling: 40)\n    --resume-key <KEY>      Resume from a previous CDX resume key\n    --quiet, -q             Do not print progress lines to stderr\n\nOUTPUT:\n    CSV columns (default): timestamp,original,mimetype,status,digest,length,archive_url\n    --json: one JSON object per line with the same field names\n\nPACING:\n    Sends one request at a time (one reader at a time), at 20 requests per\n    minute by default. Pauses on HTTP 429 and stops with exit code 4 after 3\n    consecutive 429 responses.\n    Requesting a full site or domain list is only for sites you may ask about.\n\n{EXIT_CODES}"
@@ -233,6 +234,12 @@ pub fn run(args: Vec<String>) -> i32 {
                 && rest[2..].iter().any(|a| a == "--help" || a == "-h")
             {
                 println!("{}", crate::archive::cli::history_help());
+                return 0;
+            }
+            if rest.get(1).map(|s| s.as_str()) == Some("relink")
+                && rest[2..].iter().any(|a| a == "--help" || a == "-h")
+            {
+                println!("{}", crate::archive::cli::relink_help());
                 return 0;
             }
             if rest[1..].iter().any(|a| a == "--help" || a == "-h") {
@@ -1267,6 +1274,7 @@ fn wayback_cmd(args: &[String]) -> i32 {
         },
         Some((sub, rest)) if sub == "download" => crate::archive::cli::download_cli(rest),
         Some((sub, rest)) if sub == "history" => crate::archive::cli::history_cli(rest),
+        Some((sub, rest)) if sub == "relink" => crate::archive::cli::relink_cli(rest),
         Some((other, _)) => {
             eprintln!(
                 "error: unknown wayback subcommand '{other}'\n\n{}",

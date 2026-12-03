@@ -2023,3 +2023,130 @@ fn wayback_history_rate_limited_exits_4() {
     );
     assert!(!stderr.contains("--resume-key"), "{stderr}");
 }
+
+#[test]
+fn wayback_download_local_rewrites_links() {
+    let url1 = "https://example.com/";
+    let url2 = "https://example.com/about";
+    let ts1 = "20230101120000";
+    let ts2 = "20230201120000";
+    let cdx_body = format!(
+        r#"[
+            ["urlkey","timestamp","original","mimetype","statuscode","digest","length"],
+            ["com,example)/","{ts1}","{url1}","text/html","200","D1","120"],
+            ["com,example)/about","{ts2}","{url2}","text/html","200","D2","130"]
+        ]"#
+    );
+    let srv = Server::start(move |_, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/cdx/search/cdx".into(),
+            Route::new(200, "application/json", cdx_body),
+        );
+        s.insert(
+            format!("/web/{ts1}id_/{url1}"),
+            Route::new(
+                200,
+                "text/html",
+                r#"<html><body><a href="https://example.com/about">About</a></body></html>"#,
+            )
+            .header("X-Archive-Orig-Content-Type", "text/html; charset=utf-8"),
+        );
+        s.insert(
+            format!("/web/{ts2}id_/{url2}"),
+            Route::new(
+                200,
+                "text/html",
+                r#"<html><body><a href="/">Home</a></body></html>"#,
+            )
+            .header("X-Archive-Orig-Content-Type", "text/html; charset=utf-8"),
+        );
+        s
+    });
+
+    let dir = out_dir("wayback_dl_local");
+    let (code, stdout, stderr) = run_env(
+        &[
+            "wayback",
+            "download",
+            "https://example.com/",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--local",
+            "--cdx-rate",
+            "40",
+            "--capture-rate",
+            "240",
+        ],
+        &[("SHOUTINGTOAD_ARCHIVE_BASE", &srv.base)],
+    );
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let home = std::fs::read_to_string(dir.join("example.com/index.html")).unwrap();
+    assert!(
+        home.contains(r#"href="about/index.html""#),
+        "expected relative link to about/index.html:\n{home}"
+    );
+    let about = std::fs::read_to_string(dir.join("example.com/about/index.html")).unwrap();
+    assert!(
+        about.contains(r#"href="../index.html""#),
+        "expected relative link to ../index.html:\n{about}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wayback_relink_command() {
+    let dir = out_dir("wayback_relink");
+    std::fs::create_dir_all(dir.join("example.com/about")).unwrap();
+    std::fs::write(
+        dir.join("example.com/index.html"),
+        r#"<html><body><a href="/about">About</a></body></html>"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("example.com/about/index.html"),
+        r#"<html><body><a href="https://example.com/">Home</a></body></html>"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("index.csv"),
+        concat!(
+            "url,final_url,status,content_type,fetched_at,bytes,sha256,file,archive_timestamp\n",
+            "https://example.com/,https://example.com/,200,text/html,2026-01-01T00:00:00Z,50,a,example.com/index.html,20230101000000\n",
+            "https://example.com/about,https://example.com/about,200,text/html,2026-01-01T00:00:00Z,50,b,example.com/about/index.html,20230101000000\n",
+        ),
+    )
+    .unwrap();
+
+    let (code, stdout, stderr) = run(&["wayback", "relink", dir.to_str().unwrap()]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("Rewrote 2 links in 2 files."),
+        "unexpected stdout: {stdout}"
+    );
+
+    let (code, stdout2, stderr2) = run(&["wayback", "relink", dir.to_str().unwrap()]);
+    assert_eq!(code, 0, "{stdout2}\n{stderr2}");
+    assert!(
+        stdout2.contains("Rewrote 0 links in 0 files."),
+        "second run must report 0 links: {stdout2}"
+    );
+
+    let (code, stdout_h, _) = run(&["wayback", "relink", "--help"]);
+    assert_eq!(code, 0);
+    assert!(stdout_h.contains("heuristic"), "{stdout_h}");
+    assert!(stdout_h.contains("JavaScript"), "{stdout_h}");
+    assert!(stdout_h.contains("in place"), "{stdout_h}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wayback_relink_without_index_exits_1() {
+    let dir = out_dir("wayback_relink_no_idx");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (code, stdout, stderr) = run(&["wayback", "relink", dir.to_str().unwrap()]);
+    assert_eq!(code, 1, "{stdout}\n{stderr}");
+    assert!(stderr.contains("index.csv"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -5,24 +5,31 @@ use crate::archive::cdx::{
     StatusFilter,
 };
 use crate::archive::pace::ArchivePacers;
-use crate::archive::paths::{conflict_path, local_path};
-use crate::archive::wayback::fetch_capture;
+use crate::archive::paths::{conflict_path, host_dir, local_path};
+use crate::archive::relink::{
+    extract_css_urls, is_safe_rel_path, normalize_key, read_index_rows, relink_dir,
+    resolve_candidate, srcset_url_spans,
+};
+use crate::archive::wayback::{fetch_capture, RawCapture};
 use crate::archive::ArchiveError;
 use crate::migrate::csv_records;
 use crate::report::csv_row;
 use regex::Regex;
 use reqwest::blocking::Client;
+use scraper::{ElementRef, Html};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use url::Url;
 
 const STATE_FILE: &str = ".wayback-state.json";
 const DONE_FILE: &str = ".wayback-done.txt";
@@ -31,6 +38,7 @@ const INDEX_FILE: &str = "index.csv";
 const RUN_FILE: &str = "run.json";
 const CAPTURE_LIMIT: usize = 100 * 1024 * 1024;
 const CDX_PAGE_SIZE: usize = 5000;
+const DEFAULT_REQUISITES_MAX: usize = 5000;
 const MISMATCH_MSG: &str =
     "This folder holds a download with other settings. Use --reset to start again, or choose another --dir.";
 
@@ -75,6 +83,12 @@ pub struct DownloadOptions {
     pub reset: bool,
     /// Query CDX and report counts without writing any files.
     pub dry_run: bool,
+    /// Download same-site CSS, JS, images and icons linked by saved HTML and CSS files.
+    pub page_requisites: bool,
+    /// Maximum number of page requisites to download (default: 5000).
+    pub requisites_max: usize,
+    /// Rewrite links in saved HTML and CSS files for offline browsing when no captures failed.
+    pub local: bool,
 }
 
 impl Default for DownloadOptions {
@@ -99,6 +113,9 @@ impl Default for DownloadOptions {
             keep_state: false,
             reset: false,
             dry_run: false,
+            page_requisites: false,
+            requisites_max: DEFAULT_REQUISITES_MAX,
+            local: false,
         }
     }
 }
@@ -118,6 +135,10 @@ pub struct DownloadSummary {
     pub failed: usize,
     /// Total decompressed bytes written during this run.
     pub bytes: u64,
+    /// Same-site page requisites fetched and saved during this run.
+    pub requisites: usize,
+    /// Page requisites skipped because no status-200 capture was found.
+    pub requisites_missing: usize,
 }
 
 /// Errors returned by [`run`].
@@ -268,6 +289,11 @@ pub fn run(
 
     let all_rows = read_captures_csv(&captures_path)?;
     let listed = all_rows.len();
+    let captures_by_url = if opts.page_requisites {
+        index_200_captures(&all_rows)
+    } else {
+        HashMap::new()
+    };
     let selected = select_captures(opts, all_rows);
     let selected_count = selected.len();
 
@@ -297,11 +323,11 @@ pub fn run(
     let total_bytes = AtomicU64::new(0);
     let rate_limited = AtomicBool::new(false);
     let fatal_io: Mutex<Option<String>> = Mutex::new(None);
+    let modifier = if opts.rewritten { "if_" } else { "id_" };
+    let ts_prefix = opts.all_timestamps;
 
     if total_to_fetch > 0 {
         let workers = opts.readers.clamp(1, 2).min(total_to_fetch);
-        let modifier = if opts.rewritten { "if_" } else { "id_" };
-        let ts_prefix = opts.all_timestamps;
 
         thread::scope(|s| {
             for _ in 0..workers {
@@ -360,88 +386,32 @@ pub fn run(
                         continue;
                     }
 
-                    let ts_arg = if ts_prefix {
-                        Some(cap.timestamp.as_str())
-                    } else {
-                        None
+                    let (_, body_len) = match save_captured_file(
+                        &opts.dir,
+                        cap,
+                        &raw,
+                        ts_prefix,
+                        &records,
+                        &done_path,
+                        &index_path,
+                    ) {
+                        Ok(res) => res,
+                        Err(msg) => {
+                            *fatal_io.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                            break;
+                        }
                     };
-                    let rel = local_path(&cap.original, ts_arg, &cap.mimetype);
-                    let fallback =
-                        conflict_path(&cap.original, &cap.timestamp, ts_prefix, &cap.mimetype);
-                    let written_rel =
-                        match write_capture_file(&opts.dir, &rel, &fallback, &raw.body) {
-                            Ok(p) => p,
-                            Err(e) => {
-                                *fatal_io.lock().unwrap_or_else(|e| e.into_inner()) =
-                                    Some(format!(
-                                        "could not write {}: {e}",
-                                        opts.dir.join(&rel).display()
-                                    ));
-                                break;
-                            }
-                        };
 
-                    let rel_slash = written_rel.to_string_lossy().replace('\\', "/");
-                    let content_type = raw
-                        .headers
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-                        .map(|(_, v)| v.as_str())
-                        .filter(|v| !v.is_empty())
-                        .unwrap_or_else(|| {
-                            if cap.mimetype.is_empty() || cap.mimetype == "-" {
-                                ""
-                            } else {
-                                cap.mimetype.as_str()
-                            }
-                        });
-                    let fetched_at =
-                        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-                    let body_len = raw.body.len() as u64;
-                    let body_sha = sha256_full(&raw.body);
-                    let idx_line = csv_row(&[
-                        &cap.original,
-                        &cap.original,
-                        &raw.status.to_string(),
-                        content_type,
-                        &fetched_at,
-                        &body_len.to_string(),
-                        &body_sha,
-                        &rel_slash,
-                        &cap.timestamp,
-                    ]);
-                    let done_line = format!("{} {}\n", cap.timestamp, cap.original);
-
-                    {
-                        let mut guard = records.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Err(e) = guard
-                            .done
-                            .write_all(done_line.as_bytes())
-                            .and_then(|()| guard.done.flush())
-                        {
-                            *fatal_io.lock().unwrap_or_else(|e| e.into_inner()) =
-                                Some(format!("could not write {}: {e}", done_path.display()));
-                            break;
-                        }
-                        if let Err(e) = guard
-                            .index
-                            .write_all(idx_line.as_bytes())
-                            .and_then(|()| guard.index.flush())
-                        {
-                            *fatal_io.lock().unwrap_or_else(|e| e.into_inner()) =
-                                Some(format!("could not write {}: {e}", index_path.display()));
-                            break;
-                        }
-                        let dl_now = downloaded.fetch_add(1, Ordering::Relaxed) + 1;
-                        total_bytes.fetch_add(body_len, Ordering::Relaxed);
-                        if guard.last_progress.elapsed() >= Duration::from_secs(1) {
-                            let f_now = failed.load(Ordering::Relaxed);
-                            progress(&format!(
-                                "Downloaded {dl_now} of {total_to_fetch} ({f_now} failed)"
-                            ));
-                            guard.last_progress = Instant::now();
-                        }
-                    }
+                    let dl_now = downloaded.fetch_add(1, Ordering::Relaxed) + 1;
+                    total_bytes.fetch_add(body_len, Ordering::Relaxed);
+                    let f_now = failed.load(Ordering::Relaxed);
+                    records
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .maybe_progress(
+                            || format!("Downloaded {dl_now} of {total_to_fetch} ({f_now} failed)"),
+                            progress,
+                        );
 
                     pause_after_capture(opts.delay, &stop, &rate_limited);
                 });
@@ -465,20 +435,59 @@ pub fn run(
         return Err(DownloadError::Archive(ArchiveError::Stopped));
     }
 
+    let main_downloaded = downloaded.load(Ordering::Relaxed);
+    let mut main_failed = failed.load(Ordering::Relaxed);
+    if total_to_fetch > 0 {
+        progress(&format!(
+            "Downloaded {main_downloaded} of {total_to_fetch} ({main_failed} failed)"
+        ));
+    }
+
+    let mut requisites = 0usize;
+    let mut requisites_missing = 0usize;
+    if opts.page_requisites {
+        let req_stats = run_page_requisites(
+            opts,
+            &client,
+            &pacers,
+            &stop,
+            base,
+            modifier,
+            &captures_by_url,
+            &records,
+            &done_path,
+            &index_path,
+            progress,
+        )?;
+        requisites = req_stats.saved;
+        requisites_missing = req_stats.missing;
+        main_failed += req_stats.failed;
+        total_bytes.fetch_add(req_stats.bytes, Ordering::Relaxed);
+    }
+
     let summary = DownloadSummary {
         listed,
         selected: selected_count,
-        downloaded: downloaded.load(Ordering::Relaxed),
+        downloaded: main_downloaded,
         skipped_done,
-        failed: failed.load(Ordering::Relaxed),
+        failed: main_failed,
         bytes: total_bytes.load(Ordering::Relaxed),
+        requisites,
+        requisites_missing,
     };
 
-    if total_to_fetch > 0 {
-        progress(&format!(
-            "Downloaded {} of {} ({} failed)",
-            summary.downloaded, total_to_fetch, summary.failed
-        ));
+    if opts.local {
+        if summary.failed == 0 {
+            let rs = relink_dir(&opts.dir).map_err(DownloadError::Io)?;
+            progress(&format!(
+                "Rewrote {} links in {} files.",
+                rs.links_changed, rs.rewritten
+            ));
+        } else {
+            progress(
+                "Not rewriting links: some captures failed. Run the same command again, then use wayback relink.",
+            );
+        }
     }
 
     let finished_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -554,6 +563,8 @@ fn run_dry(
         skipped_done: 0,
         failed: 0,
         bytes: 0,
+        requisites: 0,
+        requisites_missing: 0,
     })
 }
 
@@ -862,7 +873,7 @@ fn write_capture_file(
     }
 }
 
-fn write_atomic(target: &Path, data: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic(target: &Path, data: &[u8]) -> io::Result<()> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     if target.is_dir() {
@@ -965,6 +976,9 @@ fn write_run_json(
             "keep_state": opts.keep_state,
             "reset": opts.reset,
             "dry_run": opts.dry_run,
+            "page_requisites": opts.page_requisites,
+            "requisites_max": opts.requisites_max,
+            "local": opts.local,
         },
         "started": started_at,
         "finished": finished_at,
@@ -981,6 +995,698 @@ struct RecordWriters {
     done: BufWriter<File>,
     index: BufWriter<File>,
     last_progress: Instant,
+}
+
+impl RecordWriters {
+    fn maybe_progress(&mut self, msg: impl FnOnce() -> String, progress: &(dyn Fn(&str) + Sync)) {
+        if self.last_progress.elapsed() >= Duration::from_secs(1) {
+            progress(&msg());
+            self.last_progress = Instant::now();
+        }
+    }
+}
+
+fn content_type_of<'a>(headers: &'a [(String, String)], fallback_mime: &'a str) -> &'a str {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.as_str())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            if fallback_mime.is_empty() || fallback_mime == "-" {
+                ""
+            } else {
+                fallback_mime
+            }
+        })
+}
+
+fn save_captured_file(
+    dir: &Path,
+    cap: &Capture,
+    raw: &RawCapture,
+    ts_prefix: bool,
+    records: &Mutex<RecordWriters>,
+    done_path: &Path,
+    index_path: &Path,
+) -> Result<(PathBuf, u64), String> {
+    let ts_arg = if ts_prefix {
+        Some(cap.timestamp.as_str())
+    } else {
+        None
+    };
+    let rel = local_path(&cap.original, ts_arg, &cap.mimetype);
+    let fallback = conflict_path(&cap.original, &cap.timestamp, ts_prefix, &cap.mimetype);
+    let written_rel = write_capture_file(dir, &rel, &fallback, &raw.body)
+        .map_err(|e| format!("could not write {}: {e}", dir.join(&rel).display()))?;
+
+    let rel_slash = written_rel.to_string_lossy().replace('\\', "/");
+    let content_type = content_type_of(&raw.headers, &cap.mimetype);
+    let fetched_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let body_len = raw.body.len() as u64;
+    let body_sha = sha256_full(&raw.body);
+    let idx_line = csv_row(&[
+        &cap.original,
+        &cap.original,
+        &raw.status.to_string(),
+        content_type,
+        &fetched_at,
+        &body_len.to_string(),
+        &body_sha,
+        &rel_slash,
+        &cap.timestamp,
+    ]);
+    let done_line = format!("{} {}\n", cap.timestamp, cap.original);
+
+    let mut guard = records.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .done
+        .write_all(done_line.as_bytes())
+        .and_then(|()| guard.done.flush())
+        .map_err(|e| format!("could not write {}: {e}", done_path.display()))?;
+    guard
+        .index
+        .write_all(idx_line.as_bytes())
+        .and_then(|()| guard.index.flush())
+        .map_err(|e| format!("could not write {}: {e}", index_path.display()))?;
+    Ok((written_rel, body_len))
+}
+
+#[derive(Default)]
+struct RequisiteStats {
+    saved: usize,
+    missing: usize,
+    failed: usize,
+    bytes: u64,
+}
+
+#[derive(Clone)]
+struct ReqJob {
+    url: String,
+    page_ts: String,
+    next_css_depth: usize,
+}
+
+struct SameSite {
+    start_reg_host: String,
+    mirror_hosts: HashSet<String>,
+}
+
+impl SameSite {
+    fn from_download(
+        start_url: &str,
+        dir: &Path,
+        all_timestamps: bool,
+        index_rows: &[crate::archive::relink::IndexRow],
+    ) -> Self {
+        let start_reg_host = registrable_host_from_url(start_url);
+        let mut mirror_hosts = HashSet::new();
+        for row in index_rows {
+            if let Ok(u) = Url::parse(row.url.trim()) {
+                if let Some(h) = u.host_str().filter(|h| !h.is_empty()) {
+                    mirror_hosts.insert(h.to_ascii_lowercase());
+                    mirror_hosts.insert(host_dir(u.as_str()).to_ascii_lowercase());
+                }
+            }
+        }
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if !ft.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if name.starts_with('.') {
+                    continue;
+                }
+                if all_timestamps && name.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(sub_entries) = fs::read_dir(entry.path()) {
+                        for sub in sub_entries.flatten() {
+                            if sub.file_type().is_ok_and(|t| t.is_dir()) {
+                                let sub_name =
+                                    sub.file_name().to_string_lossy().to_ascii_lowercase();
+                                if !sub_name.starts_with('.') {
+                                    mirror_hosts.insert(sub_name);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    mirror_hosts.insert(name);
+                }
+            }
+        }
+        SameSite {
+            start_reg_host,
+            mirror_hosts,
+        }
+    }
+
+    fn contains(&self, u: &Url) -> bool {
+        let Some(host) = u.host_str().filter(|h| !h.is_empty()) else {
+            return false;
+        };
+        let lower = host.to_ascii_lowercase();
+        if !self.start_reg_host.is_empty()
+            && (lower == self.start_reg_host
+                || lower.ends_with(&format!(".{}", self.start_reg_host)))
+        {
+            return true;
+        }
+        self.mirror_hosts.contains(&lower)
+            || self
+                .mirror_hosts
+                .contains(&host_dir(u.as_str()).to_ascii_lowercase())
+    }
+}
+
+fn registrable_host_from_url(raw: &str) -> String {
+    let parsed = Url::parse(raw).ok().or_else(|| {
+        if !raw.contains("://") {
+            Url::parse(&format!("https://{raw}")).ok()
+        } else {
+            None
+        }
+    });
+    let Some(host) = parsed.as_ref().and_then(|u| u.host_str()) else {
+        return String::new();
+    };
+    registrable_host(host)
+}
+
+fn registrable_host(host: &str) -> String {
+    let lower = host.trim().to_ascii_lowercase();
+    let lower = lower.trim_end_matches('.');
+    if lower.is_empty() || lower.starts_with('[') || lower.parse::<IpAddr>().is_ok() {
+        return lower.to_string();
+    }
+    let labels: Vec<&str> = lower.split('.').filter(|s| !s.is_empty()).collect();
+    if labels.len() <= 2 {
+        return labels.join(".");
+    }
+    let last = labels[labels.len() - 1];
+    let second_last = labels[labels.len() - 2];
+    let two_part_cc = last.len() == 2
+        && matches!(
+            second_last,
+            "co" | "com" | "org" | "net" | "edu" | "gov" | "ac" | "sch" | "nom" | "mil"
+        );
+    let take = if two_part_cc && labels.len() >= 3 {
+        3
+    } else {
+        2
+    };
+    labels[labels.len() - take..].join(".")
+}
+
+fn index_200_captures(rows: &[Capture]) -> HashMap<String, Vec<Capture>> {
+    let mut map: HashMap<String, Vec<Capture>> = HashMap::new();
+    for c in rows {
+        if c.status == Some(200) {
+            map.entry(c.original.clone()).or_default().push(c.clone());
+        }
+    }
+    map
+}
+
+fn lookup_capture_nearest<'a>(
+    by_url: &'a HashMap<String, Vec<Capture>>,
+    req_url: &str,
+    page_ts: &str,
+) -> Option<&'a Capture> {
+    let list = by_url
+        .get(req_url)
+        .or_else(|| by_url.get(&normalize_key(req_url)))?;
+    let mut best_le: Option<&Capture> = None;
+    let mut best_gt: Option<&Capture> = None;
+    for c in list {
+        if c.timestamp.as_str() <= page_ts {
+            if best_le.is_none_or(|b| c.timestamp > b.timestamp) {
+                best_le = Some(c);
+            }
+        } else if best_gt.is_none_or(|b| c.timestamp < b.timestamp) {
+            best_gt = Some(c);
+        }
+    }
+    best_le.or(best_gt)
+}
+
+fn classify_html_or_css(file: &str, content_type: &str) -> Option<bool> {
+    let f = file.to_ascii_lowercase();
+    let ct = content_type.to_ascii_lowercase();
+    if f.ends_with(".css") || ct.contains("text/css") {
+        Some(true)
+    } else if f.ends_with(".html")
+        || f.ends_with(".htm")
+        || f.ends_with(".xhtml")
+        || ct.contains("text/html")
+        || ct.contains("application/xhtml+xml")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn extract_html_requisite_urls(html: &str, base: &Url) -> Vec<String> {
+    let doc = Html::parse_document(html);
+    let mut out = Vec::new();
+
+    for el in doc
+        .root_element()
+        .descendants()
+        .filter_map(ElementRef::wrap)
+    {
+        let name = el.value().name();
+        match name {
+            "img" => {
+                if let Some(src) = el.value().attr("src") {
+                    if let Some((u, _)) = resolve_candidate(src, base) {
+                        out.push(u);
+                    }
+                }
+                if let Some(srcset) = el.value().attr("srcset") {
+                    for (s, e) in srcset_url_spans(srcset) {
+                        if let Some((u, _)) = resolve_candidate(&srcset[s..e], base) {
+                            out.push(u);
+                        }
+                    }
+                }
+            }
+            "link" => {
+                let wants = el.value().attr("rel").is_some_and(|rel| {
+                    rel.split_whitespace().any(|tok| {
+                        let t = tok.to_ascii_lowercase();
+                        t == "stylesheet" || t == "icon" || t == "apple-touch-icon"
+                    })
+                });
+                if wants {
+                    if let Some(href) = el.value().attr("href") {
+                        if let Some((u, _)) = resolve_candidate(href, base) {
+                            out.push(u);
+                        }
+                    }
+                }
+            }
+            "script" => {
+                if let Some(src) = el.value().attr("src") {
+                    if let Some((u, _)) = resolve_candidate(src, base) {
+                        out.push(u);
+                    }
+                }
+            }
+            "video" => {
+                if let Some(poster) = el.value().attr("poster") {
+                    if let Some((u, _)) = resolve_candidate(poster, base) {
+                        out.push(u);
+                    }
+                }
+            }
+            "style" => {
+                let css: String = el.text().collect();
+                for (raw, _) in extract_css_urls(&css) {
+                    if let Some((u, _)) = resolve_candidate(&raw, base) {
+                        out.push(u);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(style_attr) = el.value().attr("style") {
+            for (raw, is_import) in extract_css_urls(style_attr) {
+                if !is_import {
+                    if let Some((u, _)) = resolve_candidate(&raw, base) {
+                        out.push(u);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_css_requisite_urls(css: &str, base: &Url, include_imports: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    for (raw, is_import) in extract_css_urls(css) {
+        if !include_imports && is_import {
+            continue;
+        }
+        let Some((abs_url, _)) = resolve_candidate(&raw, base) else {
+            continue;
+        };
+        if !include_imports && looks_like_css_url(&abs_url) {
+            continue;
+        }
+        out.push(abs_url);
+    }
+    out
+}
+
+fn looks_like_css_url(abs_url: &str) -> bool {
+    Url::parse(abs_url).is_ok_and(|u| u.path().to_ascii_lowercase().ends_with(".css"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_page_requisites(
+    opts: &DownloadOptions,
+    client: &Client,
+    pacers: &Arc<ArchivePacers>,
+    stop: &Arc<AtomicBool>,
+    base: &str,
+    modifier: &str,
+    captures_by_url: &HashMap<String, Vec<Capture>>,
+    records: &Mutex<RecordWriters>,
+    done_path: &Path,
+    index_path: &Path,
+    progress: &(dyn Fn(&str) + Sync),
+) -> Result<RequisiteStats, DownloadError> {
+    if opts.requisites_max == 0 {
+        return Ok(RequisiteStats::default());
+    }
+
+    let index_rows = read_index_rows(&opts.dir).map_err(DownloadError::Io)?;
+    let same_site = SameSite::from_download(&opts.url, &opts.dir, opts.all_timestamps, &index_rows);
+
+    let mut in_index: HashSet<String> = HashSet::new();
+    let mut initial_by_file: HashMap<String, (String, String, bool)> = HashMap::new();
+    let mut initial_order: Vec<String> = Vec::new();
+    for row in &index_rows {
+        let u_trim = row.url.trim();
+        if !u_trim.is_empty() {
+            in_index.insert(normalize_key(u_trim));
+        }
+        if row.status.trim() != "200" {
+            continue;
+        }
+        let file = row.file.trim().replace('\\', "/");
+        if file.is_empty() || !is_safe_rel_path(&file) {
+            continue;
+        }
+        let Some(is_css) = classify_html_or_css(&file, &row.content_type) else {
+            continue;
+        };
+        match initial_by_file.get(&file) {
+            Some((_, prev_ts, _)) if row.archive_timestamp.as_str() < prev_ts.as_str() => {}
+            Some(_) => {
+                initial_by_file.insert(
+                    file,
+                    (u_trim.to_string(), row.archive_timestamp.clone(), is_css),
+                );
+            }
+            None => {
+                initial_by_file.insert(
+                    file.clone(),
+                    (u_trim.to_string(), row.archive_timestamp.clone(), is_css),
+                );
+                initial_order.push(file);
+            }
+        }
+    }
+
+    let mut queued: HashSet<String> = HashSet::new();
+    let mut wave: Vec<ReqJob> = Vec::new();
+    for file in initial_order {
+        let Some((page_url, page_ts, is_css)) = initial_by_file.get(&file) else {
+            continue;
+        };
+        let Ok(base_url) = Url::parse(page_url) else {
+            continue;
+        };
+        let Ok(bytes) = fs::read(opts.dir.join(&file)) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let found = if *is_css {
+            extract_css_requisite_urls(&text, &base_url, true)
+        } else {
+            extract_html_requisite_urls(&text, &base_url)
+        };
+        for req_url in found {
+            let Ok(parsed) = Url::parse(&req_url) else {
+                continue;
+            };
+            if !same_site.contains(&parsed) {
+                continue;
+            }
+            let key = normalize_key(&req_url);
+            if in_index.contains(&key) || !queued.insert(key) {
+                continue;
+            }
+            wave.push(ReqJob {
+                url: req_url,
+                page_ts: page_ts.clone(),
+                next_css_depth: 1,
+            });
+        }
+    }
+
+    if wave.is_empty() {
+        return Ok(RequisiteStats::default());
+    }
+
+    let cdx = CdxClient::new(client.clone(), pacers.cdx.clone(), stop.clone()).with_base(base);
+    let saved = AtomicUsize::new(0);
+    let missing = AtomicUsize::new(0);
+    let failed = AtomicUsize::new(0);
+    let processed = AtomicUsize::new(0);
+    let total_bytes = AtomicU64::new(0);
+    let total_known = AtomicUsize::new(wave.len());
+    let rate_limited = AtomicBool::new(false);
+    let fatal_io: Mutex<Option<String>> = Mutex::new(None);
+    let ts_prefix = opts.all_timestamps;
+
+    while !wave.is_empty() {
+        let remaining_budget = opts
+            .requisites_max
+            .saturating_sub(saved.load(Ordering::Relaxed));
+        if remaining_budget == 0
+            || stop.load(Ordering::Relaxed)
+            || rate_limited.load(Ordering::Relaxed)
+            || fatal_io.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        {
+            break;
+        }
+
+        let current_wave = std::mem::take(&mut wave);
+        let wave_len = current_wave.len();
+        let cursor = AtomicUsize::new(0);
+        let next_wave_candidates: Mutex<Vec<(String, String, String, usize)>> =
+            Mutex::new(Vec::new());
+        let workers = opts.readers.clamp(1, 2).min(wave_len).min(remaining_budget);
+
+        thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| loop {
+                    if stop.load(Ordering::Relaxed)
+                        || rate_limited.load(Ordering::Relaxed)
+                        || fatal_io.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+                        || saved.load(Ordering::Relaxed) >= opts.requisites_max
+                    {
+                        break;
+                    }
+                    let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                    if idx >= wave_len {
+                        break;
+                    }
+                    let job = &current_wave[idx];
+
+                    let cap = if let Some(found) =
+                        lookup_capture_nearest(captures_by_url, &job.url, &job.page_ts)
+                    {
+                        found.clone()
+                    } else {
+                        let mut q = CdxQuery::new(&job.url);
+                        q.match_type = MatchType::Exact;
+                        q.statuses = StatusFilter::Ok200;
+                        q.closest = if job.page_ts.is_empty() {
+                            None
+                        } else {
+                            Some(job.page_ts.clone())
+                        };
+                        q.sort = Some("closest".to_string());
+                        q.page_size = 1;
+                        q.max_rows = Some(1);
+                        match cdx.captures(&q) {
+                            Ok(rows) => match rows.into_iter().next() {
+                                Some(c) => c,
+                                None => {
+                                    missing.fetch_add(1, Ordering::Relaxed);
+                                    let done_now = processed.fetch_add(1, Ordering::Relaxed) + 1;
+                                    let total_now = total_known.load(Ordering::Relaxed);
+                                    records
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .maybe_progress(
+                                            || format!("Page requisites: {done_now} of {total_now}"),
+                                            progress,
+                                        );
+                                    continue;
+                                }
+                            },
+                            Err(ArchiveError::RateLimited) => {
+                                rate_limited.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            Err(ArchiveError::Stopped) => break,
+                            Err(e) => {
+                                failed.fetch_add(1, Ordering::Relaxed);
+                                processed.fetch_add(1, Ordering::Relaxed);
+                                progress(&format!("failed {}: {e}", job.url));
+                                continue;
+                            }
+                        }
+                    };
+
+                    if saved.load(Ordering::Relaxed) >= opts.requisites_max {
+                        break;
+                    }
+
+                    let archive_url =
+                        format!("{base}/web/{}{}/{}", cap.timestamp, modifier, cap.original);
+                    let raw = match fetch_capture(
+                        client,
+                        pacers,
+                        stop,
+                        base,
+                        &archive_url,
+                        CAPTURE_LIMIT,
+                        opts.retries,
+                    ) {
+                        Ok(r) => r,
+                        Err(ArchiveError::RateLimited) => {
+                            rate_limited.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        Err(ArchiveError::Stopped) => break,
+                        Err(e) => {
+                            failed.fetch_add(1, Ordering::Relaxed);
+                            processed.fetch_add(1, Ordering::Relaxed);
+                            progress(&format!("failed {}: {e}", cap.original));
+                            pause_after_capture(opts.delay, stop, &rate_limited);
+                            continue;
+                        }
+                    };
+
+                    let acceptable = if opts.all_statuses {
+                        true
+                    } else {
+                        raw.status == 200 && !raw.body.is_empty()
+                    };
+                    if !acceptable {
+                        failed.fetch_add(1, Ordering::Relaxed);
+                        processed.fetch_add(1, Ordering::Relaxed);
+                        let reason = if raw.status != 200 {
+                            format!("HTTP {}", raw.status)
+                        } else {
+                            "empty body".to_string()
+                        };
+                        progress(&format!("failed {}: {reason}", cap.original));
+                        pause_after_capture(opts.delay, stop, &rate_limited);
+                        continue;
+                    }
+
+                    let (written_rel, body_len) = match save_captured_file(
+                        &opts.dir,
+                        &cap,
+                        &raw,
+                        ts_prefix,
+                        records,
+                        done_path,
+                        index_path,
+                    ) {
+                        Ok(res) => res,
+                        Err(msg) => {
+                            *fatal_io.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                            break;
+                        }
+                    };
+
+                    saved.fetch_add(1, Ordering::Relaxed);
+                    total_bytes.fetch_add(body_len, Ordering::Relaxed);
+                    let done_now = processed.fetch_add(1, Ordering::Relaxed) + 1;
+                    let total_now = total_known.load(Ordering::Relaxed);
+                    records
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .maybe_progress(
+                            || format!("Page requisites: {done_now} of {total_now}"),
+                            progress,
+                        );
+
+                    let ct = content_type_of(&raw.headers, &cap.mimetype);
+                    let rel_str = written_rel.to_string_lossy();
+                    if job.next_css_depth <= 2 && classify_html_or_css(&rel_str, ct) == Some(true)
+                    {
+                        let css_text = String::from_utf8_lossy(&raw.body).into_owned();
+                        next_wave_candidates
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((
+                                cap.original.clone(),
+                                cap.timestamp.clone(),
+                                css_text,
+                                job.next_css_depth,
+                            ));
+                    }
+
+                    pause_after_capture(opts.delay, stop, &rate_limited);
+                });
+            }
+        });
+
+        if let Some(msg) = fatal_io.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            return Err(DownloadError::Io(msg));
+        }
+        if rate_limited.load(Ordering::Relaxed) {
+            return Err(DownloadError::Archive(ArchiveError::RateLimited));
+        }
+        if stop.load(Ordering::Relaxed) {
+            return Err(DownloadError::Archive(ArchiveError::Stopped));
+        }
+
+        let candidates = next_wave_candidates
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        for (css_url, css_ts, css_text, depth) in candidates {
+            let Ok(css_base) = Url::parse(&css_url) else {
+                continue;
+            };
+            let include_imports = depth < 2;
+            for req_url in extract_css_requisite_urls(&css_text, &css_base, include_imports) {
+                let Ok(parsed) = Url::parse(&req_url) else {
+                    continue;
+                };
+                if !same_site.contains(&parsed) {
+                    continue;
+                }
+                let key = normalize_key(&req_url);
+                if in_index.contains(&key) || !queued.insert(key) {
+                    continue;
+                }
+                wave.push(ReqJob {
+                    url: req_url,
+                    page_ts: css_ts.clone(),
+                    next_css_depth: depth + 1,
+                });
+            }
+        }
+        total_known.fetch_add(wave.len(), Ordering::Relaxed);
+    }
+
+    let done_final = processed.load(Ordering::Relaxed);
+    let total_final = total_known.load(Ordering::Relaxed);
+    if total_final > 0 {
+        progress(&format!("Page requisites: {done_final} of {total_final}"));
+    }
+
+    Ok(RequisiteStats {
+        saved: saved.load(Ordering::Relaxed),
+        missing: missing.load(Ordering::Relaxed),
+        failed: failed.load(Ordering::Relaxed),
+        bytes: total_bytes.load(Ordering::Relaxed),
+    })
 }
 
 #[cfg(test)]
@@ -1011,6 +1717,14 @@ mod tests {
             Self {
                 status: 200,
                 headers: vec![("X-Archive-Orig-Content-Type", "text/html; charset=utf-8")],
+                body: body.into(),
+            }
+        }
+
+        fn css(body: impl Into<String>) -> Self {
+            Self {
+                status: 200,
+                headers: vec![("X-Archive-Orig-Content-Type", "text/css")],
                 body: body.into(),
             }
         }
@@ -1417,6 +2131,186 @@ mod tests {
         let state_json: serde_json::Value = serde_json::from_str(&state_raw).unwrap();
         assert_eq!(state_json["cdx_resume_key"], "KEEP_KEY");
         assert_eq!(state_json["listing_done"], false);
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn requisite_is_fetched_from_captures_list() {
+        let cdx = r#"[
+            ["urlkey","timestamp","original","mimetype","statuscode","digest","length"],
+            ["com,example)/","20230501000000","https://example.com/","text/html","200","D1","50"],
+            ["com,example)/style.css","20220101000000","https://example.com/style.css","text/css","200","D2","20"],
+            ["com,example)/style.css","20240101000000","https://example.com/style.css","text/css","200","D3","20"]
+        ]"#;
+        let (base, reqs, handle) = start_mock(vec![
+            MockRoute::json(cdx),
+            MockRoute::html(
+                r#"<html><head><link rel="stylesheet" href="/style.css"></head></html>"#,
+            ),
+            MockRoute::css("body { color: #111; }"),
+        ]);
+        let dir = test_dir("req_captures");
+        let mut opts = base_opts("https://example.com/", dir.clone());
+        opts.limit = Some(1);
+        opts.page_requisites = true;
+
+        let summary = run(
+            &opts,
+            archive_client("ShoutingToad-Test/1.0", 5),
+            fast_pacers(),
+            Arc::new(AtomicBool::new(false)),
+            &base,
+            &|_| {},
+        )
+        .unwrap();
+
+        assert_eq!(summary.downloaded, 1);
+        assert_eq!(summary.requisites, 1);
+        assert_eq!(summary.requisites_missing, 0);
+        assert_eq!(
+            fs::read_to_string(dir.join("example.com/style.css")).unwrap(),
+            "body { color: #111; }"
+        );
+        let idx = fs::read_to_string(dir.join("index.csv")).unwrap();
+        assert!(idx.contains("https://example.com/style.css"), "{idx}");
+        let log = reqs.lock().unwrap();
+        assert_eq!(log.len(), 3);
+        // Nearest at or before page timestamp 20230501000000 is 20220101000000.
+        assert!(
+            log[2].contains("/web/20220101000000id_/https://example.com/style.css"),
+            "{}",
+            log[2]
+        );
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn requisite_falls_back_to_cdx_lookup() {
+        let main_cdx = r#"[
+            ["urlkey","timestamp","original","mimetype","statuscode","digest","length"],
+            ["com,example)/","20230501000000","https://example.com/","text/html","200","D1","50"]
+        ]"#;
+        let css_cdx = r#"[
+            ["urlkey","timestamp","original","mimetype","statuscode","digest","length"],
+            ["com,example)/app.css","20230401000000","https://example.com/app.css","text/css","200","D2","20"]
+        ]"#;
+        let (base, reqs, handle) = start_mock(vec![
+            MockRoute::json(main_cdx),
+            MockRoute::html(r#"<html><head><link rel="stylesheet" href="/app.css"></head></html>"#),
+            MockRoute::json(css_cdx),
+            MockRoute::css("h1 { margin: 0; }"),
+        ]);
+        let dir = test_dir("req_cdx");
+        let mut opts = base_opts("https://example.com/", dir.clone());
+        opts.page_requisites = true;
+
+        let summary = run(
+            &opts,
+            archive_client("ShoutingToad-Test/1.0", 5),
+            fast_pacers(),
+            Arc::new(AtomicBool::new(false)),
+            &base,
+            &|_| {},
+        )
+        .unwrap();
+
+        assert_eq!(summary.downloaded, 1);
+        assert_eq!(summary.requisites, 1);
+        assert_eq!(summary.requisites_missing, 0);
+        assert_eq!(
+            fs::read_to_string(dir.join("example.com/app.css")).unwrap(),
+            "h1 { margin: 0; }"
+        );
+        let log = reqs.lock().unwrap();
+        assert_eq!(log.len(), 4);
+        assert!(log[2].contains("closest=20230501000000"), "{}", log[2]);
+        assert!(log[2].contains("sort=closest"), "{}", log[2]);
+        assert!(log[2].contains("limit=1"), "{}", log[2]);
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_requisite_is_counted() {
+        let main_cdx = r#"[
+            ["urlkey","timestamp","original","mimetype","statuscode","digest","length"],
+            ["com,example)/","20230501000000","https://example.com/","text/html","200","D1","50"]
+        ]"#;
+        let (base, reqs, handle) = start_mock(vec![
+            MockRoute::json(main_cdx),
+            MockRoute::html(
+                r#"<html><body><img src="/nope.png"><img src="https://other.org/ext.png"></body></html>"#,
+            ),
+            MockRoute::json("[]"),
+        ]);
+        let dir = test_dir("req_missing");
+        let mut opts = base_opts("https://example.com/", dir.clone());
+        opts.page_requisites = true;
+
+        let summary = run(
+            &opts,
+            archive_client("ShoutingToad-Test/1.0", 5),
+            fast_pacers(),
+            Arc::new(AtomicBool::new(false)),
+            &base,
+            &|_| {},
+        )
+        .unwrap();
+
+        assert_eq!(summary.downloaded, 1);
+        assert_eq!(summary.requisites, 0);
+        assert_eq!(summary.requisites_missing, 1);
+        assert_eq!(summary.failed, 0);
+        assert_eq!(reqs.lock().unwrap().len(), 3);
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn css_import_is_followed_two_levels() {
+        let main_cdx = r#"[
+            ["urlkey","timestamp","original","mimetype","statuscode","digest","length"],
+            ["com,example)/","20230501000000","https://example.com/","text/html","200","D1","50"]
+        ]"#;
+        let a_cdx = r#"[
+            ["urlkey","timestamp","original","mimetype","statuscode","digest","length"],
+            ["com,example)/a.css","20230501000000","https://example.com/a.css","text/css","200","D2","20"]
+        ]"#;
+        let b_cdx = r#"[
+            ["urlkey","timestamp","original","mimetype","statuscode","digest","length"],
+            ["com,example)/b.css","20230501000000","https://example.com/b.css","text/css","200","D3","20"]
+        ]"#;
+        let (base, reqs, handle) = start_mock(vec![
+            MockRoute::json(main_cdx),
+            MockRoute::html(r#"<html><head><link rel="stylesheet" href="/a.css"></head></html>"#),
+            MockRoute::json(a_cdx),
+            MockRoute::css(r#"@import "/b.css"; body { color: black; }"#),
+            MockRoute::json(b_cdx),
+            MockRoute::css(r#"@import "/c.css"; p { margin: 0; }"#),
+        ]);
+        let dir = test_dir("req_css2");
+        let mut opts = base_opts("https://example.com/", dir.clone());
+        opts.page_requisites = true;
+
+        let summary = run(
+            &opts,
+            archive_client("ShoutingToad-Test/1.0", 5),
+            fast_pacers(),
+            Arc::new(AtomicBool::new(false)),
+            &base,
+            &|_| {},
+        )
+        .unwrap();
+
+        assert_eq!(summary.downloaded, 1);
+        assert_eq!(summary.requisites, 2);
+        assert_eq!(summary.requisites_missing, 0);
+        assert!(dir.join("example.com/a.css").is_file());
+        assert!(dir.join("example.com/b.css").is_file());
+        assert!(!dir.join("example.com/c.css").exists());
+        assert_eq!(reqs.lock().unwrap().len(), 6);
         handle.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }

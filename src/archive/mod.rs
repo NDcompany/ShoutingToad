@@ -9,6 +9,7 @@ pub mod download;
 pub mod history;
 pub mod pace;
 pub mod paths;
+pub mod relink;
 pub mod wayback;
 
 use std::fmt;

@@ -5,6 +5,7 @@ use crate::archive::download::{run, DownloadError, DownloadOptions};
 use crate::archive::history::{summarise, HistoryRow};
 use crate::archive::pace::ArchivePacers;
 use crate::archive::paths::host_dir;
+use crate::archive::relink::relink_dir;
 use crate::archive::{archive_client, base_url, ArchiveError};
 use crate::crawler::DEFAULT_UA;
 use crate::report::csv_row;
@@ -24,6 +25,7 @@ USAGE:
 OPTIONS:
     --dir <DIR>             Output folder (default: wayback-<host> in the current folder)
     --exact                 Same as --match exact
+    --subdomains            Same as --match domain (include subdomains; conflicts with --exact)
     --match <MODE>          exact, prefix (default), host or domain
     --from <TS>             Start timestamp (1 to 14 digits, inclusive)
     --to <TS>               End timestamp (1 to 14 digits, inclusive)
@@ -35,6 +37,9 @@ OPTIONS:
     --exclude <REGEX>       Skip URLs matching REGEX (repeatable; /regex/ allowed)
     --limit <N>             Download at most N selected captures
     --rewritten             Fetch archive-rewritten files (if_) instead of originals (id_)
+    --page-requisites       Download same-site CSS, JS, images and icons linked by saved pages
+    --requisites-max <N>    Maximum page requisites to download (default: 5000)
+    --local                 Rewrite links in saved HTML and CSS for offline browsing
     --retries <N>           Retries on 5xx or network errors (default: 3, range: 0 to 10)
     --delay <MS>            Extra pause after each capture, in milliseconds (default: 0)
     --readers <N>           Concurrent readers: 1 (default) or 2
@@ -108,6 +113,11 @@ pub fn download_cli(args: &[String]) -> i32 {
                 }
                 return 0;
             }
+            if parsed.opts.local && summary.failed > 0 && quiet {
+                eprintln!(
+                    "Not rewriting links: some captures failed. Run the same command again, then use wayback relink."
+                );
+            }
             if !quiet {
                 eprintln!(
                     "Done: {} downloaded, {} skipped, {} failed ({} bytes) in {}",
@@ -153,6 +163,8 @@ fn parse_download_args(args: &[String], quiet: &mut bool) -> Result<ParsedDownlo
     let mut opts = DownloadOptions::default();
     let mut cdx_rate: u32 = 20;
     let mut capture_rate: u32 = 60;
+    let mut saw_exact = false;
+    let mut saw_subdomains = false;
 
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -167,7 +179,14 @@ fn parse_download_args(args: &[String], quiet: &mut bool) -> Result<ParsedDownlo
         };
         match a.as_str() {
             "--dir" => dir = Some(PathBuf::from(val("--dir")?)),
-            "--exact" => opts.match_type = MatchType::Exact,
+            "--exact" => {
+                saw_exact = true;
+                opts.match_type = MatchType::Exact;
+            }
+            "--subdomains" => {
+                saw_subdomains = true;
+                opts.match_type = MatchType::Domain;
+            }
             "--match" => opts.match_type = MatchType::from_str(&val("--match")?)?,
             "--from" => opts.from = Some(validate_ts(&val("--from")?, "--from")?),
             "--to" => opts.to = Some(validate_ts(&val("--to")?, "--to")?),
@@ -181,6 +200,11 @@ fn parse_download_args(args: &[String], quiet: &mut bool) -> Result<ParsedDownlo
                 .push(compile_regex(&val("--exclude")?, "--exclude")?),
             "--limit" => opts.limit = Some(num(val("--limit")?, "--limit")?),
             "--rewritten" => opts.rewritten = true,
+            "--page-requisites" => opts.page_requisites = true,
+            "--requisites-max" => {
+                opts.requisites_max = num(val("--requisites-max")?, "--requisites-max")?
+            }
+            "--local" => opts.local = true,
             "--retries" => {
                 let n = num(val("--retries")?, "--retries")?;
                 if n > 10 {
@@ -227,6 +251,9 @@ fn parse_download_args(args: &[String], quiet: &mut bool) -> Result<ParsedDownlo
         }
     }
 
+    if saw_exact && saw_subdomains {
+        return Err("--exact and --subdomains cannot be used together".into());
+    }
     if opts.at.is_some() && opts.all_timestamps {
         return Err("--at and --all-timestamps cannot be used together".into());
     }
@@ -501,5 +528,92 @@ fn write_history_row(w: &mut dyn Write, row: &HistoryRow, json_lines: bool) -> s
             &row.archive_url,
         ]);
         w.write_all(line.as_bytes())
+    }
+}
+
+const RELINK_HELP: &str = "\
+USAGE:
+    shouting-toad wayback relink <DIR>
+
+DESCRIPTION:
+    Rewrite links in HTML and CSS files listed in <DIR>/index.csv for
+    offline browsing.
+
+NOTES:
+    Link rewriting is heuristic: links that JavaScript builds are not found.
+    Pages are changed in place, so keep a copy if you want the originals.
+
+EXIT CODES:
+    0 ok, 1 error or missing index.csv";
+
+/// Help text for `shouting-toad wayback relink --help`.
+pub fn relink_help() -> &'static str {
+    RELINK_HELP
+}
+
+/// Run `shouting-toad wayback relink` with the arguments after `relink`.
+pub fn relink_cli(args: &[String]) -> i32 {
+    let mut dir: Option<PathBuf> = None;
+    for a in args {
+        if a.starts_with('-') {
+            eprintln!("error: unknown option '{a}'");
+            return 1;
+        }
+        if dir.is_some() {
+            eprintln!("error: unexpected argument '{a}'");
+            return 1;
+        }
+        dir = Some(PathBuf::from(a));
+    }
+    let Some(dir) = dir else {
+        eprintln!("error: wayback relink needs a folder");
+        return 1;
+    };
+    if !dir.join("index.csv").is_file() {
+        eprintln!("error: {} has no index.csv", dir.display());
+        return 1;
+    }
+    match relink_dir(&dir) {
+        Ok(summary) => {
+            println!(
+                "Rewrote {} links in {} files.",
+                summary.links_changed, summary.rewritten
+            );
+            0
+        }
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subdomains_means_domain_match() {
+        let mut quiet = false;
+        let args = vec![
+            "https://example.com/".to_string(),
+            "--subdomains".to_string(),
+        ];
+        let parsed = parse_download_args(&args, &mut quiet).unwrap();
+        assert_eq!(parsed.opts.match_type, MatchType::Domain);
+
+        let conflict1 = vec![
+            "https://example.com/".to_string(),
+            "--exact".to_string(),
+            "--subdomains".to_string(),
+        ];
+        assert!(parse_download_args(&conflict1, &mut quiet).is_err());
+
+        let conflict2 = vec![
+            "https://example.com/".to_string(),
+            "--subdomains".to_string(),
+            "--exact".to_string(),
+        ];
+        assert!(parse_download_args(&conflict2, &mut quiet).is_err());
     }
 }
