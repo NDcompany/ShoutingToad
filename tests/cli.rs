@@ -27,10 +27,16 @@ fn out_dir(name: &str) -> PathBuf {
 }
 
 fn run(args: &[&str]) -> (i32, String, String) {
-    let o = Command::new(env!("CARGO_BIN_EXE_shouting-toad"))
-        .args(args)
-        .output()
-        .expect("binary runs");
+    run_env(args, &[])
+}
+
+fn run_env(args: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_shouting-toad"));
+    cmd.args(args);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let o = cmd.output().expect("binary runs");
     (
         o.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&o.stdout).into_owned(),
@@ -366,6 +372,7 @@ fn every_subcommand_accepts_help() {
         "reextract",
         "checks",
         "rules",
+        "wayback",
     ] {
         for flag in ["--help", "-h"] {
             for args in [vec![cmd, flag], vec![cmd, "extra", flag]] {
@@ -1357,4 +1364,147 @@ fn schema_csv_and_types() {
     assert_eq!(arr[0]["locality"], "Utrecht");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wayback_list_prints_csv() {
+    let page1 = r#"[
+        ["urlkey","timestamp","original","mimetype","statuscode","digest","length"],
+        ["com,example)/","20230101120000","https://example.com/","text/html","200","D1","100"],
+        [],
+        ["KEY1"]
+    ]"#;
+    let page2 = r#"[
+        ["urlkey","timestamp","original","mimetype","statuscode","digest","length"],
+        ["com,example)/about","20230201120000","https://example.com/about","text/html","200","D2","200"]
+    ]"#;
+
+    let srv_csv = Server::start(|_, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/cdx/search/cdx".into(),
+            sequence(vec![
+                Route::new(200, "application/json", page1),
+                Route::new(200, "application/json", page2),
+            ]),
+        );
+        s
+    });
+    let (code, stdout, stderr) = run_env(
+        &[
+            "wayback",
+            "list",
+            "https://example.com/",
+            "--match",
+            "prefix",
+        ],
+        &[("SHOUTINGTOAD_ARCHIVE_BASE", &srv_csv.base)],
+    );
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "{stdout}");
+    assert_eq!(
+        lines[0],
+        "timestamp,original,mimetype,status,digest,length,archive_url"
+    );
+    assert_eq!(
+        lines[1],
+        format!(
+            "20230101120000,https://example.com/,text/html,200,D1,100,{}/web/20230101120000id_/https://example.com/",
+            srv_csv.base
+        )
+    );
+    assert_eq!(
+        lines[2],
+        format!(
+            "20230201120000,https://example.com/about,text/html,200,D2,200,{}/web/20230201120000id_/https://example.com/about",
+            srv_csv.base
+        )
+    );
+    assert!(stderr.contains("CDX page 1, 1 rows"), "{stderr}");
+    assert!(stderr.contains("CDX page 2, 2 rows"), "{stderr}");
+
+    let srv_json = Server::start(|_, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/cdx/search/cdx".into(),
+            sequence(vec![
+                Route::new(200, "application/json", page1),
+                Route::new(200, "application/json", page2),
+            ]),
+        );
+        s
+    });
+    let (code, stdout, stderr) = run_env(
+        &[
+            "wayback",
+            "list",
+            "https://example.com/",
+            "--json",
+            "--quiet",
+        ],
+        &[("SHOUTINGTOAD_ARCHIVE_BASE", &srv_json.base)],
+    );
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let jlines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(jlines.len(), 2, "{stdout}");
+    let v0: serde_json::Value = serde_json::from_str(jlines[0]).unwrap();
+    let v1: serde_json::Value = serde_json::from_str(jlines[1]).unwrap();
+    assert_eq!(v0["timestamp"], "20230101120000");
+    assert_eq!(v0["status"], 200);
+    assert_eq!(
+        v0["archive_url"],
+        format!(
+            "{}/web/20230101120000id_/https://example.com/",
+            srv_json.base
+        )
+    );
+    assert_eq!(v1["original"], "https://example.com/about");
+    assert!(stderr.is_empty(), "quiet mode wrote stderr: {stderr}");
+
+    let srv_429 = Server::start(|_, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/cdx/search/cdx".into(),
+            sequence(vec![
+                Route::new(200, "application/json", page1),
+                Route::new(429, "text/plain", "rate limited"),
+                Route::new(429, "text/plain", "rate limited"),
+                Route::new(429, "text/plain", "rate limited"),
+            ]),
+        );
+        s
+    });
+    let (code, stdout, stderr) = run_env(
+        &[
+            "wayback",
+            "list",
+            "https://example.com/",
+            "--cdx-rate",
+            "40",
+            "--quiet",
+        ],
+        &[
+            ("SHOUTINGTOAD_ARCHIVE_BASE", &srv_429.base),
+            ("SHOUTINGTOAD_ARCHIVE_PAUSE_MS", "20"),
+        ],
+    );
+    assert_eq!(code, 4, "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("Stopped by archive.org rate limits. Resume with: shouting-toad wayback list https://example.com/ --cdx-rate 40 --quiet --resume-key KEY1"),
+        "unexpected resume advice:\n{stderr}"
+    );
+
+    let (code, _, stderr) = run(&["wayback", "list", "https://example.com/", "--from", "20xx"]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("--from"), "{stderr}");
+
+    let (code, _, stderr) = run(&["wayback"]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("wayback list"), "{stderr}");
+
+    let (code, stdout, _) = run(&["wayback", "list", "--help"]);
+    assert_eq!(code, 0);
+    assert!(stdout.contains("one reader at a time"), "{stdout}");
+    assert!(stdout.contains("sites you may ask about"), "{stdout}");
 }

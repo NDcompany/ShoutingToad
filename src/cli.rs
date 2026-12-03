@@ -38,6 +38,8 @@ const USAGE_CHECKS: &str = "    shouting-toad checks                  Print ever
 const USAGE_RULES: &str =
     "    shouting-toad rules validate <PATH>…  Check rule pack files (or folders of them)
     shouting-toad rules list <PATH>…      List the rules in rule packs";
+const USAGE_WAYBACK: &str = "    shouting-toad wayback list <URL> [OPTIONS]
+                                          List Wayback Machine captures for a URL or site";
 const USAGE_META: &str = "    shouting-toad --version | --help";
 
 const OPT_OUT: &str = "    --out <DIR>             Output folder (default: shoutingtoad-report)";
@@ -130,7 +132,8 @@ const OUT_REEXTRACT: &str =
 const EXIT_CODES: &str = "EXIT CODES:
     0 success, 1 error, 2 --fail-on / --fail-on-new threshold reached, or
     validate-redirects found a wrong redirect,
-    3 too many local network or DNS failures (--max-local-errors)";
+    3 too many local network or DNS failures (--max-local-errors),
+    4 stopped by archive.org rate limits (resumable with --resume-key)";
 
 const EXAMPLES: &str = "EXAMPLES:
     Count pages that load Google Tag Manager:
@@ -170,8 +173,14 @@ fn help_text(cmd: Option<&str>) -> String {
         ),
         Some("checks") => format!("USAGE:\n{USAGE_CHECKS}\n\n{EXIT_CODES}"),
         Some("rules") => format!("USAGE:\n{USAGE_RULES}\n\n{EXIT_CODES}"),
+        Some("wayback") => format!(
+            "USAGE:\n{USAGE_WAYBACK}\n\nSUBCOMMANDS:\n    list    List Wayback Machine captures for a URL or site\n\nRun `shouting-toad wayback list --help` for options.\n\nPACING:\n    Sends one request at a time (one reader at a time), at 20 CDX requests per\n    minute by default (ceiling 40). Pauses on HTTP 429 and stops with exit\n    code 4 after 3 consecutive 429s.\n    Requesting a full site or domain list is only for sites you may ask about.\n\n{EXIT_CODES}"
+        ),
+        Some("wayback list") => format!(
+            "USAGE:\n{USAGE_WAYBACK}\n\nOPTIONS:\n    --match <MODE>          exact (default), prefix, host or domain\n    --from <TS>             Start timestamp (1 to 14 digits, inclusive)\n    --to <TS>               End timestamp (1 to 14 digits, inclusive)\n    --all                   Include all HTTP statuses, not only 200\n    --changes-only          Drop consecutive captures with the same digest\n    --newest                Keep only the newest capture per URL\n    --at <TS>               Keep the newest capture at or before TS per URL\n    --limit <N>             Stop after N captures\n    --page-size <N>         Rows per CDX request (default: 5000)\n    --json                  Write JSON lines instead of CSV\n    --out <FILE>            Output file (default: stdout)\n    --cdx-rate <N>          CDX requests per minute (default: 20, ceiling: 40)\n    --resume-key <KEY>      Resume from a previous CDX resume key\n    --quiet, -q             Do not print progress lines to stderr\n\nOUTPUT:\n    CSV columns (default): timestamp,original,mimetype,status,digest,length,archive_url\n    --json: one JSON object per line with the same field names\n\nPACING:\n    Sends one request at a time (one reader at a time), at 20 requests per\n    minute by default. Pauses on HTTP 429 and stops with exit code 4 after 3\n    consecutive 429 responses.\n    Requesting a full site or domain list is only for sites you may ask about.\n\n{EXIT_CODES}"
+        ),
         _ => format!(
-            "{HEADER}\n\nUSAGE:\n{USAGE_DESKTOP}\n{USAGE_CRAWL}\n{USAGE_LIST}\n{USAGE_COMPARE}\n{USAGE_MIGRATE}\n{USAGE_VALIDATE}\n{USAGE_REEXTRACT}\n{USAGE_CHECKS}\n{USAGE_RULES}\n{USAGE_META}\n\nOPTIONS:\n{opts}\n{OPT_LIST}\n\n{OPT_COMPARE_NOTE}\n\nOUTPUT FILES:\n{OUT_CRAWL}\n{OUT_COMPARE}\n{OUT_MIGRATE}\n{OUT_VALIDATE}\n{OUT_REEXTRACT}\n\n{EXIT_CODES}\n\n{EXAMPLES}"
+            "{HEADER}\n\nUSAGE:\n{USAGE_DESKTOP}\n{USAGE_CRAWL}\n{USAGE_LIST}\n{USAGE_COMPARE}\n{USAGE_MIGRATE}\n{USAGE_VALIDATE}\n{USAGE_REEXTRACT}\n{USAGE_CHECKS}\n{USAGE_RULES}\n{USAGE_WAYBACK}\n{USAGE_META}\n\nOPTIONS:\n{opts}\n{OPT_LIST}\n\n{OPT_COMPARE_NOTE}\n\nOUTPUT FILES:\n{OUT_CRAWL}\n{OUT_COMPARE}\n{OUT_MIGRATE}\n{OUT_VALIDATE}\n{OUT_REEXTRACT}\n\n{EXIT_CODES}\n\n{EXAMPLES}"
         ),
     }
 }
@@ -201,6 +210,19 @@ pub fn run(args: Vec<String>) -> i32 {
             0
         }
         Some("rules") => rules_cmd(&rest[1..]),
+        Some("wayback") => {
+            if rest.get(1).map(|s| s.as_str()) == Some("list")
+                && rest[2..].iter().any(|a| a == "--help" || a == "-h")
+            {
+                println!("{}", help_text(Some("wayback list")));
+                return 0;
+            }
+            if rest[1..].iter().any(|a| a == "--help" || a == "-h") {
+                println!("{}", help_text(Some("wayback")));
+                return 0;
+            }
+            wayback_cmd(&rest[1..])
+        }
         Some(
             cmd @ ("crawl" | "list" | "compare" | "migrate" | "validate-redirects" | "reextract"),
         ) => {
@@ -1167,6 +1189,322 @@ fn rules_cmd(args: &[String]) -> i32 {
         println!("All rule packs are valid.");
     }
     0
+}
+
+fn wayback_cmd(args: &[String]) -> i32 {
+    match args.split_first() {
+        Some((sub, rest)) if sub == "list" => match wayback_list_cmd(rest) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("error: {e}");
+                1
+            }
+        },
+        Some((other, _)) => {
+            eprintln!(
+                "error: unknown wayback subcommand '{other}'\n\n{}",
+                help_text(Some("wayback"))
+            );
+            1
+        }
+        None => {
+            eprintln!("{}", help_text(Some("wayback")));
+            1
+        }
+    }
+}
+
+fn validate_ts(s: &str, flag: &str) -> Result<String, String> {
+    let t = s.trim();
+    if t.is_empty() || t.len() > 14 || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("{flag} must be 1 to 14 digits (got '{s}')"));
+    }
+    Ok(t.to_string())
+}
+
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty() && !s.contains(|c: char| c.is_whitespace() || c == '"') {
+        s.to_string()
+    } else {
+        format!("\"{}\"", s.replace('"', "\\\""))
+    }
+}
+
+fn format_resume_cmd(args: &[String], key: Option<&str>) -> String {
+    let mut parts = vec![
+        "shouting-toad".to_string(),
+        "wayback".to_string(),
+        "list".to_string(),
+    ];
+    let mut skip_next = false;
+    for a in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if a == "--resume-key" {
+            skip_next = true;
+            continue;
+        }
+        if a.starts_with("--resume-key=") {
+            continue;
+        }
+        parts.push(shell_quote(a));
+    }
+    if let Some(k) = key {
+        parts.push("--resume-key".to_string());
+        parts.push(shell_quote(k));
+    }
+    parts.join(" ")
+}
+
+fn write_capture_row(
+    w: &mut dyn Write,
+    c: &crate::archive::cdx::Capture,
+    json_lines: bool,
+) -> std::io::Result<()> {
+    let archive_url = c.raw_url();
+    if json_lines {
+        let obj = serde_json::json!({
+            "timestamp": c.timestamp,
+            "original": c.original,
+            "mimetype": c.mimetype,
+            "status": c.status,
+            "digest": c.digest,
+            "length": c.length,
+            "archive_url": archive_url,
+        });
+        serde_json::to_writer(&mut *w, &obj).map_err(std::io::Error::other)?;
+        w.write_all(b"\n")
+    } else {
+        let status = c.status.map(|s| s.to_string()).unwrap_or_default();
+        let length = c.length.map(|n| n.to_string()).unwrap_or_default();
+        let line = report::csv_row(&[
+            &c.timestamp,
+            &c.original,
+            &c.mimetype,
+            &status,
+            &c.digest,
+            &length,
+            &archive_url,
+        ]);
+        w.write_all(line.as_bytes())
+    }
+}
+
+fn wayback_list_cmd(args: &[String]) -> Result<i32, String> {
+    use crate::archive::cdx::{
+        dedupe_by_digest, nearest_at, newest_per_url, Capture, CdxClient, CdxQuery, MatchType,
+        StatusFilter,
+    };
+    use crate::archive::pace::ArchivePacers;
+    use crate::archive::{archive_client, ArchiveError};
+    use std::collections::HashMap;
+    use std::str::FromStr;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    let mut target: Option<String> = None;
+    let mut match_type = MatchType::Exact;
+    let mut from: Option<String> = None;
+    let mut to: Option<String> = None;
+    let mut all_statuses = false;
+    let mut changes_only = false;
+    let mut newest = false;
+    let mut at_ts: Option<String> = None;
+    let mut max_rows: Option<usize> = None;
+    let mut page_size: usize = 5000;
+    let mut json_lines = false;
+    let mut out_file: Option<PathBuf> = None;
+    let mut cdx_rate: Option<u32> = None;
+    let mut resume_key: Option<String> = None;
+    let mut quiet = false;
+
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = |name: &str| {
+            it.next()
+                .cloned()
+                .ok_or_else(|| format!("{name} needs a value"))
+        };
+        let num = |s: String, name: &str| {
+            s.parse::<usize>()
+                .map_err(|_| format!("{name} must be a number"))
+        };
+        match a.as_str() {
+            "--match" => match_type = MatchType::from_str(&val("--match")?)?,
+            "--from" => from = Some(validate_ts(&val("--from")?, "--from")?),
+            "--to" => to = Some(validate_ts(&val("--to")?, "--to")?),
+            "--all" => all_statuses = true,
+            "--changes-only" => changes_only = true,
+            "--newest" => newest = true,
+            "--at" => at_ts = Some(validate_ts(&val("--at")?, "--at")?),
+            "--limit" => max_rows = Some(num(val("--limit")?, "--limit")?),
+            "--page-size" => {
+                let n = num(val("--page-size")?, "--page-size")?;
+                if n == 0 {
+                    return Err("--page-size must be at least 1".into());
+                }
+                page_size = n;
+            }
+            "--json" => json_lines = true,
+            "--out" => out_file = Some(PathBuf::from(val("--out")?)),
+            "--cdx-rate" => {
+                let n = num(val("--cdx-rate")?, "--cdx-rate")?;
+                if n == 0 {
+                    return Err("--cdx-rate must be at least 1".into());
+                }
+                cdx_rate = Some(n as u32);
+            }
+            "--resume-key" => resume_key = Some(val("--resume-key")?),
+            "--quiet" | "-q" => quiet = true,
+            s if s.starts_with('-') => return Err(format!("unknown option '{s}'")),
+            s => {
+                if target.is_some() {
+                    return Err(format!("unexpected argument '{s}'"));
+                }
+                target = Some(s.to_string());
+            }
+        }
+    }
+
+    if newest && at_ts.is_some() {
+        return Err("--newest and --at cannot be used together".into());
+    }
+    let url = target.ok_or("wayback list needs a URL")?;
+
+    let mut query = CdxQuery::new(url);
+    query.match_type = match_type;
+    query.from = from;
+    query.to = to;
+    query.statuses = if all_statuses {
+        StatusFilter::All
+    } else {
+        StatusFilter::Ok200
+    };
+    query.page_size = page_size;
+    query.max_rows = max_rows;
+    query.resume_key = resume_key;
+
+    let pacers = match cdx_rate {
+        Some(rate) => ArchivePacers::with_rates(rate, 60),
+        None => ArchivePacers::default(),
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let client = CdxClient::new(archive_client(crawler::DEFAULT_UA, 30), pacers.cdx, stop);
+
+    let open_writer = || -> Result<Box<dyn Write>, String> {
+        match &out_file {
+            Some(p) => {
+                let f = File::create(p)
+                    .map_err(|e| format!("could not create {}: {e}", p.display()))?;
+                Ok(Box::new(BufWriter::new(f)))
+            }
+            None => Ok(Box::new(BufWriter::new(std::io::stdout()))),
+        }
+    };
+
+    let needs_buffer = newest || at_ts.is_some();
+    let mut page_num = 0usize;
+    let mut total_rows = 0usize;
+
+    if needs_buffer {
+        let mut collected: Vec<Capture> = Vec::new();
+        let res = client.query(&query, &mut |page| {
+            page_num += 1;
+            total_rows += page.len();
+            if !quiet {
+                eprintln!("CDX page {page_num}, {total_rows} rows");
+            }
+            collected.extend_from_slice(page);
+            true
+        });
+        match res {
+            Ok(_) => {}
+            Err(ArchiveError::RateLimited) => {
+                let key = client.last_resume_key();
+                let cmd = format_resume_cmd(args, key.as_deref());
+                eprintln!("Stopped by archive.org rate limits. Resume with: {cmd}");
+                return Ok(4);
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return Ok(e.exit_code());
+            }
+        }
+        if changes_only {
+            collected = dedupe_by_digest(collected);
+        }
+        if newest {
+            collected = newest_per_url(&collected);
+        } else if let Some(ts) = &at_ts {
+            collected = nearest_at(&collected, ts);
+        }
+
+        let mut w = open_writer()?;
+        if !json_lines {
+            w.write_all(b"timestamp,original,mimetype,status,digest,length,archive_url\n")
+                .map_err(|e| format!("write error: {e}"))?;
+        }
+        for c in &collected {
+            write_capture_row(&mut *w, c, json_lines).map_err(|e| format!("write error: {e}"))?;
+        }
+        w.flush().map_err(|e| format!("write error: {e}"))?;
+        return Ok(0);
+    }
+
+    let mut w = open_writer()?;
+    if !json_lines {
+        w.write_all(b"timestamp,original,mimetype,status,digest,length,archive_url\n")
+            .map_err(|e| format!("write error: {e}"))?;
+    }
+    let mut last_digest: HashMap<String, String> = HashMap::new();
+    let mut write_err: Option<String> = None;
+
+    let res = client.query(&query, &mut |page| {
+        page_num += 1;
+        total_rows += page.len();
+        if !quiet {
+            eprintln!("CDX page {page_num}, {total_rows} rows");
+        }
+        for c in page {
+            if changes_only {
+                if last_digest.get(&c.urlkey) == Some(&c.digest) {
+                    continue;
+                }
+                last_digest.insert(c.urlkey.clone(), c.digest.clone());
+            }
+            if let Err(e) = write_capture_row(&mut *w, c, json_lines) {
+                write_err = Some(format!("write error: {e}"));
+                return false;
+            }
+        }
+        if let Err(e) = w.flush() {
+            write_err = Some(format!("write error: {e}"));
+            return false;
+        }
+        true
+    });
+
+    if let Some(e) = write_err {
+        return Err(e);
+    }
+    match res {
+        Ok(_) => {
+            w.flush().map_err(|e| format!("write error: {e}"))?;
+            Ok(0)
+        }
+        Err(ArchiveError::RateLimited) => {
+            let key = client.last_resume_key();
+            let cmd = format_resume_cmd(args, key.as_deref());
+            eprintln!("Stopped by archive.org rate limits. Resume with: {cmd}");
+            Ok(4)
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            Ok(e.exit_code())
+        }
+    }
 }
 
 /// `(local_errors, total_non_meta, pct)` for pages excluding robots.txt and sitemap pages.
