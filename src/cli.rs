@@ -112,8 +112,8 @@ const OPT_VALIDATE_CRAWL: &str =
 const OPT_LIST: &str =
     "    --per-site-pages <N>    Also fetch up to N key pages of each listed site (price, contact, booking...), found from its homepage links
     --page-match <REGEX>    Link text or path words that pick the key pages, most wanted first (default: prices, booking, contact, about, team, services, menu words in several languages)
-    --from-store <DIR>      Audit pages saved with --save-html instead of fetching live
-    --wayback <TS|YEAR>     Audit each URL's Wayback Machine capture nearest TS (1 to 14 digits, or a 4-digit year); one reader at a time";
+    --from-store <DIR>      Audit pages saved with --save-html (or by `wayback download`) instead of fetching live; external links and resources are not checked
+    --wayback <TS|YEAR>     Audit each URL's Wayback Machine capture nearest TS (1 to 14 digits, or a 4-digit year); one reader at a time; external links and resources are not checked";
 
 const OUT_CRAWL: &str =
     "    crawl, list: report.html, issues.csv, issue_urls.csv, internal.csv, inlinks.csv,
@@ -473,6 +473,12 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
     }
     if !list_mode && has_wayback {
         return Err("--wayback works with list only".into());
+    }
+    if has_store || has_wayback {
+        // A replay holds only the listed pages: linked images, scripts and other sites would all
+        // come back "not found", and each one would cost the archive two requests.
+        cfg.check_external = false;
+        cfg.check_resources = false;
     }
     if has_wayback && cfg.threads > 1 {
         if threads_set && !quiet {
