@@ -1098,11 +1098,14 @@ fn tech_csv_lists_hits() {
     let internal = std::fs::read_to_string(out1.join("internal.csv")).unwrap();
     let mut int_lines = internal.lines();
     let int_header: Vec<&str> = int_lines.next().unwrap().split(',').collect();
-    assert_eq!(int_header.last().copied(), Some("Tech"));
+    let tech_idx = int_header
+        .iter()
+        .position(|&h| h == "Tech")
+        .expect("Tech column");
     let int_row = int_lines
         .find(|l| l.starts_with(&format!("{url},")))
         .unwrap();
-    let tech_cell = int_row.split(',').next_back().unwrap();
+    let tech_cell = int_row.split(',').nth(tech_idx).unwrap();
     for id in ["wordpress", "gtm", "php"] {
         assert!(
             tech_cell.contains(id),
@@ -1159,6 +1162,112 @@ html = ['id="custom-marker"']
     assert_eq!(code, 0, "{stdout}\n{stderr}");
     let tech3 = std::fs::read_to_string(out3.join("tech.csv")).unwrap();
     assert!(tech3.contains(",custom-widget,"), "{tech3}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn business_columns_in_internal_csv() {
+    let srv = Server::start(|b, _, _| {
+        let mut s = Site::new();
+        let body = format!(
+            r#"<!DOCTYPE html><html lang="en"><head><title>Local Biz {b}</title><script src="https://cdn.trustindex.io/loader.js?123"></script></head><body><a href="https://calendly.com/acme/30min">Book</a><a href="https://wa.me/31612345678">WhatsApp</a><iframe src="https://www.google.com/maps/embed?pb=!1m18"></iframe><a href="tel:+31201234567">Call</a><p>Consultation from $45</p></body></html>"#
+        );
+        s.insert("/".into(), html(body));
+        s
+    });
+
+    let dir = out_dir("business_cols");
+    std::fs::create_dir_all(&dir).unwrap();
+    let urls_file = dir.join("urls.txt");
+    let url = srv.url("/");
+    std::fs::write(&urls_file, format!("{url}\n")).unwrap();
+
+    let out1 = dir.join("out1");
+    let (code, stdout, stderr) = run(&[
+        "list",
+        urls_file.to_str().unwrap(),
+        "--out",
+        out1.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+
+    let tech_csv = std::fs::read_to_string(out1.join("tech.csv")).unwrap();
+    assert!(
+        tech_csv.lines().any(|l| l.contains(",business,")),
+        "expected business group rows in tech.csv:\n{tech_csv}"
+    );
+
+    let internal = std::fs::read_to_string(out1.join("internal.csv")).unwrap();
+    let mut lines = internal.lines();
+    let header: Vec<&str> = lines.next().unwrap().split(',').collect();
+    let row: Vec<&str> = lines
+        .find(|l| l.starts_with(&format!("{url},")))
+        .unwrap()
+        .split(',')
+        .collect();
+    let cell = |name: &str| {
+        let idx = header
+            .iter()
+            .position(|&h| h == name)
+            .unwrap_or_else(|| panic!("missing column {name}"));
+        row[idx]
+    };
+    assert_eq!(cell("Has Booking"), "true");
+    assert_eq!(cell("Booking Tool"), "Calendly");
+    assert_eq!(cell("Ordering Tool"), "");
+    assert_eq!(cell("Review Widget"), "Trustindex");
+    assert_eq!(cell("Maps"), "embed");
+    assert_eq!(cell("Messaging"), "WhatsApp");
+    assert_eq!(cell("Tel Links"), "1");
+    assert_eq!(cell("Prices Found"), "1");
+    assert_eq!(cell("Price Samples"), "$45");
+    assert_eq!(cell("Opening Hours"), "");
+
+    let out2 = dir.join("out2");
+    let (code, stdout, stderr) = run(&[
+        "list",
+        urls_file.to_str().unwrap(),
+        "--no-tech",
+        "--out",
+        out2.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let internal2 = std::fs::read_to_string(out2.join("internal.csv")).unwrap();
+    let mut lines2 = internal2.lines();
+    let header2: Vec<&str> = lines2.next().unwrap().split(',').collect();
+    let row2: Vec<&str> = lines2
+        .find(|l| l.starts_with(&format!("{url},")))
+        .unwrap()
+        .split(',')
+        .collect();
+    let cell2 = |name: &str| {
+        let idx = header2
+            .iter()
+            .position(|&h| h == name)
+            .unwrap_or_else(|| panic!("missing column {name}"));
+        row2[idx]
+    };
+    assert_eq!(cell2("Has Booking"), "false");
+    for col in [
+        "Booking Tool",
+        "Ordering Tool",
+        "Review Widget",
+        "Maps",
+        "Messaging",
+        "Tel Links",
+        "Prices Found",
+        "Price Samples",
+        "Opening Hours",
+    ] {
+        assert_eq!(
+            cell2(col),
+            "",
+            "column {col} should be empty with --no-tech"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

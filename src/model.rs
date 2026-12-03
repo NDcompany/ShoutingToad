@@ -189,6 +189,48 @@ pub struct TechHit {
     pub evidence: String,
 }
 
+/// Extracted business signals (booking, ordering, reviews, maps, messaging, phone, prices, hours).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BusinessInfo {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub booking_tool: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub ordering_tool: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub review_widget: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub maps: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub messaging: String,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub tel_links: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub prices_found: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub price_samples: Vec<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub opening_hours: String,
+}
+
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
+}
+
+impl BusinessInfo {
+    pub fn is_empty(&self) -> bool {
+        self.booking_tool.is_empty()
+            && self.ordering_tool.is_empty()
+            && self.review_widget.is_empty()
+            && self.maps.is_empty()
+            && self.messaging.is_empty()
+            && self.tel_links == 0
+            && self.prices_found == 0
+            && self.price_samples.is_empty()
+            && self.opening_hours.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Page {
     pub id: usize,
@@ -226,6 +268,9 @@ pub struct Page {
     /// Detected technologies and trackers on HTML pages.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tech: Vec<TechHit>,
+    /// Extracted business signals (booking, reviews, maps, prices, opening hours).
+    #[serde(default, skip_serializing_if = "BusinessInfo::is_empty")]
+    pub business: BusinessInfo,
     /// After JavaScript rendering (only when rendering was on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rendered: Option<Box<crate::render::Rendered>>,

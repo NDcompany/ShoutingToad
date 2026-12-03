@@ -164,6 +164,16 @@ pub fn internal_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -> io::
             "Meta Refresh Delay",
             "From Seed",
             "Tech",
+            "Has Booking",
+            "Booking Tool",
+            "Ordering Tool",
+            "Review Widget",
+            "Maps",
+            "Messaging",
+            "Tel Links",
+            "Prices Found",
+            "Price Samples",
+            "Opening Hours",
         ])
         .copied()
         .collect::<Vec<_>>(),
@@ -187,6 +197,19 @@ pub fn internal_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -> io::
             .map(|t| t.id.as_str())
             .collect::<Vec<_>>()
             .join("; ");
+        let b = &p.business;
+        let has_booking = !b.booking_tool.is_empty();
+        let tel_links = if b.tel_links > 0 {
+            b.tel_links.to_string()
+        } else {
+            String::new()
+        };
+        let prices_found = if b.prices_found > 0 {
+            b.prices_found.to_string()
+        } else {
+            String::new()
+        };
+        let price_samples = b.price_samples.join("; ");
         out.row(&[
             &p.url,
             &p.kind(),
@@ -241,6 +264,16 @@ pub fn internal_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -> io::
             &mr_delay,
             &p.from_seed.as_deref().unwrap_or(""),
             &tech,
+            &has_booking,
+            &b.booking_tool,
+            &b.ordering_tool,
+            &b.review_widget,
+            &b.maps,
+            &b.messaging,
+            &tel_links,
+            &prices_found,
+            &price_samples,
+            &b.opening_hours,
         ])?;
     }
     out.finish()

@@ -1846,6 +1846,7 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
     let data = parse_html_probed(&text, &url, probes);
     if let Some(fp) = &sh.fingerprints {
         page.tech = fp.detect(&page.url, &resp.headers, &text);
+        page.business = crate::fingerprints::business(&text, &page.tech);
     }
 
     // Error pages are parsed for reporting but their links are not followed.

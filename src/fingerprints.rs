@@ -1,6 +1,6 @@
 //! Built-in and user-supplied technology and tracker fingerprinting.
 
-use crate::model::TechHit;
+use crate::model::{BusinessInfo, TechHit};
 use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
@@ -318,15 +318,166 @@ fn record_match(caps: &regex::Captures<'_>, evidence: &mut Option<String>, versi
 }
 
 fn truncate_evidence(s: &str) -> String {
+    truncate_bytes(s, EVIDENCE_MAX_BYTES)
+}
+
+fn truncate_bytes(s: &str, max_bytes: usize) -> String {
     let mut end = 0;
     for (i, ch) in s.char_indices() {
         let next = i + ch.len_utf8();
-        if next > EVIDENCE_MAX_BYTES {
+        if next > max_bytes {
             break;
         }
         end = next;
     }
     s[..end].to_string()
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => s[..idx].to_string(),
+        None => s.to_string(),
+    }
+}
+
+/// Extract business signals (booking, ordering, reviews, maps, messaging, tel links, prices, opening hours).
+pub fn business(html: &str, hits: &[TechHit]) -> BusinessInfo {
+    static TEL_RE: OnceLock<Regex> = OnceLock::new();
+    static STRIP_RE: OnceLock<Regex> = OnceLock::new();
+    static PRICE_PRE_RE: OnceLock<Regex> = OnceLock::new();
+    static PRICE_RE: OnceLock<Regex> = OnceLock::new();
+    static WEEKDAY_RE: OnceLock<Regex> = OnceLock::new();
+    static TIME_RANGE_RE: OnceLock<Regex> = OnceLock::new();
+    static HOURS_HEADING_RE: OnceLock<Regex> = OnceLock::new();
+
+    let booking_tool = hits
+        .iter()
+        .find(|h| h.category == "booking")
+        .map(|h| h.name.clone())
+        .unwrap_or_default();
+    let ordering_tool = hits
+        .iter()
+        .find(|h| h.category == "ordering")
+        .map(|h| h.name.clone())
+        .unwrap_or_default();
+    let review_widget = hits
+        .iter()
+        .find(|h| h.category == "review")
+        .map(|h| h.name.clone())
+        .unwrap_or_default();
+    let maps = if hits
+        .iter()
+        .any(|h| h.category == "maps" && !h.id.ends_with("-link"))
+    {
+        "embed".to_string()
+    } else if hits.iter().any(|h| h.category == "maps") {
+        "link".to_string()
+    } else {
+        String::new()
+    };
+    let messaging = hits
+        .iter()
+        .filter(|h| h.category == "messaging")
+        .map(|h| h.name.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    if html.is_empty() {
+        return BusinessInfo {
+            booking_tool,
+            ordering_tool,
+            review_widget,
+            maps,
+            messaging,
+            ..Default::default()
+        };
+    }
+
+    let tel_re = TEL_RE.get_or_init(|| Regex::new(r#"(?i)href\s*=\s*["']tel:"#).unwrap());
+    let tel_links = tel_re.find_iter(html).count();
+
+    let strip_re = STRIP_RE.get_or_init(|| {
+        Regex::new(r"(?is)<script\b[^>]*>.*?</script>|<style\b[^>]*>.*?</style>|<noscript\b[^>]*>.*?</noscript>|<!--.*?-->|<[^>]+>")
+            .unwrap()
+    });
+    let stripped = strip_re.replace_all(html, " ");
+    let visible = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    let price_pre_re = PRICE_PRE_RE
+        .get_or_init(|| Regex::new(r"(?i)[€$£₹]|rs|inr|eur|usd|gbp|aed|cad|aud|euro").unwrap());
+    let mut prices_found = 0;
+    let mut price_samples = Vec::new();
+    if price_pre_re.is_match(html) {
+        let price_re = PRICE_RE.get_or_init(|| {
+            Regex::new(
+                r"(?:(?:[€$£₹]|\b(?:Rs\.|Rs\b|INR\b|EUR\b|USD\b|GBP\b|AED\b|CAD\b|AUD\b))\s*\d+(?:[.,]\d+)*|\d+(?:[.,]\d+)*\s*(?:[€$£₹]|/-|(?i:euro)\b|(?:EUR|USD)\b))",
+            )
+            .unwrap()
+        });
+        for m in price_re.find_iter(&visible) {
+            prices_found += 1;
+            if price_samples.len() < 3 {
+                price_samples.push(truncate_chars(m.as_str().trim(), 30));
+            }
+        }
+    }
+
+    let weekday_re = WEEKDAY_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun|maandag|dinsdag|woensdag|donderdag|vrijdag|zaterdag|zondag|ma|di|wo|do|vr|za|zo|montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonntag|mo|mi|fr|sa|so|lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche|lun|mar|mer|jeu|ven|sam|dim|lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo|mi[eé]|jue|vie|s[aá]b|dom|luned[iì]|marted[iì]|mercoled[iì]|gioved[iì]|venerd[iì]|sabato|domenica|gio)\b",
+        )
+        .unwrap()
+    });
+    let time_range_re = TIME_RANGE_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:\b(?:[01]?\d|2[0-3])(?:[:.][0-5]\d|h(?:[0-5]\d)?|\s*(?:am|pm))\b\s*(?:-|–|—|to|tot|bis|à)\s*(?:[01]?\d|2[0-3])(?:[:.][0-5]\d|h(?:[0-5]\d)?|\s*(?:am|pm))?\b|\b(?:[01]?\d|2[0-3])\s+(?:to|tot|bis|à)\s+(?:[01]?\d|2[0-3])\b)",
+        )
+        .unwrap()
+    });
+    let hours_heading_re = HOURS_HEADING_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:opening\s+hours|hours|openingstijden|öffnungszeiten|horaires|horario|orari)\b",
+        )
+        .unwrap()
+    });
+
+    let weekdays: Vec<(usize, usize)> = weekday_re
+        .find_iter(&visible)
+        .map(|m| (m.start(), m.end()))
+        .collect();
+    let has_table = !weekdays.is_empty()
+        && time_range_re.find_iter(&visible).any(|tm| {
+            weekdays.iter().any(|&(ws, we)| {
+                let gap = if tm.start() >= we {
+                    visible[we..tm.start()].chars().count()
+                } else if ws >= tm.end() {
+                    visible[tm.end()..ws].chars().count()
+                } else {
+                    0
+                };
+                gap <= 60
+            })
+        });
+
+    let opening_hours = if has_table {
+        "table".to_string()
+    } else if hours_heading_re.is_match(&visible) {
+        "mention".to_string()
+    } else {
+        String::new()
+    };
+
+    BusinessInfo {
+        booking_tool,
+        ordering_tool,
+        review_widget,
+        maps,
+        messaging,
+        tel_links,
+        prices_found,
+        price_samples,
+        opening_hours,
+    }
 }
 
 #[cfg(test)]
@@ -494,5 +645,37 @@ html = ['[unclosed']
         let hits = fp.detect("https://example.test/", &[], snippet);
         let gtm = hits.iter().find(|h| h.id == "gtm").expect("gtm detected");
         assert_eq!(gtm.evidence, "GTM-ABC123");
+    }
+
+    #[test]
+    fn business_extractors() {
+        let fp = Fingerprints::builtin();
+        let html = r#"
+            <html><body>
+                <a href="https://calendly.com/acme/30min">Book</a>
+                <iframe src="https://www.google.com/maps/embed?pb=!1m18"></iframe>
+                <a href="tel:+31201234567">Call us</a>
+                <a HREF='tel:+31207654321'>Support</a>
+                <p>Mon-Fri 9:00 - 17:30</p>
+                <p>Haircut from € 45,50 and $1,299.00</p>
+                <script>var config = { price: "$5" };</script>
+            </body></html>
+        "#;
+        let hits = fp.detect("https://example.test/", &[], html);
+        let info = business(html, &hits);
+        assert_eq!(info.booking_tool, "Calendly");
+        assert_eq!(info.maps, "embed");
+        assert_eq!(info.tel_links, 2);
+        assert_eq!(info.prices_found, 2);
+        assert_eq!(info.price_samples, vec!["€ 45,50", "$1,299.00"]);
+        assert_eq!(info.opening_hours, "table");
+
+        let mention_html =
+            "<html><body><h2>Opening hours</h2><p>Call for details.</p></body></html>";
+        let mention = business(mention_html, &[]);
+        assert_eq!(mention.opening_hours, "mention");
+
+        let empty = business("", &[]);
+        assert_eq!(empty, BusinessInfo::default());
     }
 }

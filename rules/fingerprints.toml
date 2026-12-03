@@ -992,3 +992,605 @@ group = "hosting"
 category = "hosting"
 header = { server = '^AmazonS3$' }
 sample_header = "server: AmazonS3"
+
+# Business: booking
+
+[[fp]]
+id = "calendly"
+name = "Calendly"
+group = "business"
+category = "booking"
+html = ['calendly\.com/']
+sample = '<a href="https://calendly.com/acme/30min">Book a call</a>'
+
+[[fp]]
+id = "acuity"
+name = "Acuity Scheduling"
+group = "business"
+category = "booking"
+html = ['acuityscheduling\.com']
+sample = '<iframe src="https://app.acuityscheduling.com/schedule.php?owner=12345"></iframe>'
+
+[[fp]]
+id = "setmore"
+name = "Setmore"
+group = "business"
+category = "booking"
+html = ['setmore\.com']
+sample = '<a href="https://acme.setmore.com">Book now</a>'
+
+[[fp]]
+id = "simplybook"
+name = "SimplyBook.me"
+group = "business"
+category = "booking"
+html = ['simplybook\.\w+']
+sample = '<script src="https://acme.simplybook.me/v2/widget/widget.js"></script>'
+
+[[fp]]
+id = "square-appointments"
+name = "Square Appointments"
+group = "business"
+category = "booking"
+html = ['squareup\.com/appointments', 'square\.site']
+sample = '<a href="https://squareup.com/appointments/book/abc/acme">Book</a>'
+
+[[fp]]
+id = "booksy"
+name = "Booksy"
+group = "business"
+category = "booking"
+html = ['booksy\.com']
+sample = '<a href="https://booksy.com/en-us/12345_acme">Book on Booksy</a>'
+
+[[fp]]
+id = "fresha"
+name = "Fresha"
+group = "business"
+category = "booking"
+html = ['fresha\.com']
+sample = '<a href="https://www.fresha.com/a/acme-salon">Book now</a>'
+
+[[fp]]
+id = "treatwell"
+name = "Treatwell"
+group = "business"
+category = "booking"
+html = ['treatwell\.\w+']
+sample = '<a href="https://www.treatwell.co.uk/place/acme/">Book</a>'
+
+[[fp]]
+id = "mindbody"
+name = "Mindbody"
+group = "business"
+category = "booking"
+html = ['mindbodyonline\.com', 'mindbody\.io']
+sample = '<script src="https://widgets.mindbodyonline.com/javascripts/healcode.js"></script>'
+
+[[fp]]
+id = "vagaro"
+name = "Vagaro"
+group = "business"
+category = "booking"
+html = ['vagaro\.com']
+sample = '<a href="https://www.vagaro.com/acmesalon">Book</a>'
+
+[[fp]]
+id = "glofox"
+name = "Glofox"
+group = "business"
+category = "booking"
+html = ['glofox\.com']
+sample = '<iframe src="https://app.glofox.com/portal/#/branch/123/classes"></iframe>'
+
+[[fp]]
+id = "zocdoc"
+name = "Zocdoc"
+group = "business"
+category = "booking"
+html = ['zocdoc\.com']
+sample = '<a href="https://www.zocdoc.com/doctor/dr-smith-123">Book</a>'
+
+[[fp]]
+id = "doctolib"
+name = "Doctolib"
+group = "business"
+category = "booking"
+html = ['doctolib\.\w+']
+sample = '<a href="https://www.doctolib.fr/medecin-generaliste/paris/jean-dupont">Prendre RDV</a>'
+
+[[fp]]
+id = "dentally"
+name = "Dentally"
+group = "business"
+category = "booking"
+html = ['dentally\.\w+']
+sample = '<a href="https://portal.dentally.co/acme/appointments">Book</a>'
+
+[[fp]]
+id = "nexhealth"
+name = "NexHealth"
+group = "business"
+category = "booking"
+html = ['nexhealth\.com']
+sample = '<script src="https://www.nexhealth.com/widget/123.js"></script>'
+
+[[fp]]
+id = "localmed"
+name = "LocalMed"
+group = "business"
+category = "booking"
+html = ['localmed\.com']
+sample = '<script src="https://www.localmed.com/widgets/123.js"></script>'
+
+[[fp]]
+id = "jameda"
+name = "jameda"
+group = "business"
+category = "booking"
+html = ['jameda\.de']
+sample = '<a href="https://www.jameda.de/aerzte/dr-mueller">Termin buchen</a>'
+
+[[fp]]
+id = "docplanner"
+name = "Docplanner"
+group = "business"
+category = "booking"
+html = ['docplanner\.\w+', 'doctoralia\.\w+']
+sample = '<a href="https://www.doctoralia.es/medico/juan-perez">Pedir cita</a>'
+
+[[fp]]
+id = "opentable"
+name = "OpenTable"
+group = "business"
+category = "booking"
+html = ['opentable\.\w+']
+sample = '<script src="https://www.opentable.com/widget/reservation/loader?rid=123"></script>'
+
+[[fp]]
+id = "resy"
+name = "Resy"
+group = "business"
+category = "booking"
+html = ['resy\.com']
+sample = '<script src="https://widgets.resy.com/embed.js"></script>'
+
+[[fp]]
+id = "sevenrooms"
+name = "SevenRooms"
+group = "business"
+category = "booking"
+html = ['sevenrooms\.com']
+sample = '<script src="https://www.sevenrooms.com/widget/embed.js"></script>'
+
+[[fp]]
+id = "thefork"
+name = "TheFork"
+group = "business"
+category = "booking"
+html = ['thefork\.\w+', 'lafourchette\.com']
+sample = '<iframe src="https://module.lafourchette.com/en_GB/module/123"></iframe>'
+
+[[fp]]
+id = "quandoo"
+name = "Quandoo"
+group = "business"
+category = "booking"
+html = ['quandoo\.\w+']
+sample = '<script src="https://booking-widget.quandoo.com/index.js"></script>'
+
+[[fp]]
+id = "formitable"
+name = "Formitable"
+group = "business"
+category = "booking"
+html = ['formitable\.com']
+sample = '<script src="https://cdn.formitable.com/sdk/v1/ft.sdk.min.js"></script>'
+
+[[fp]]
+id = "zenchef"
+name = "Zenchef"
+group = "business"
+category = "booking"
+html = ['zenchef\.com']
+sample = '<script src="https://sdk.zenchef.com/v1/sdk.min.js"></script>'
+
+[[fp]]
+id = "resengo"
+name = "Resengo"
+group = "business"
+category = "booking"
+html = ['resengo\.com']
+sample = '<iframe src="https://www.resengo.com/Code/Resengo/?ID=123"></iframe>'
+
+[[fp]]
+id = "bookatable"
+name = "Bookatable"
+group = "business"
+category = "booking"
+html = ['bookatable\.\w+']
+sample = '<a href="https://www.bookatable.co.uk/acme">Reserve</a>'
+
+[[fp]]
+id = "tock"
+name = "Tock"
+group = "business"
+category = "booking"
+html = ['exploretock\.com']
+sample = '<a href="https://www.exploretock.com/acme">Reserve</a>'
+
+[[fp]]
+id = "cal-com"
+name = "Cal.com"
+group = "business"
+category = "booking"
+html = ['cal\.com/']
+sample = '<a href="https://cal.com/acme/30min">Book</a>'
+
+[[fp]]
+id = "etermin"
+name = "eTermin"
+group = "business"
+category = "booking"
+html = ['etermin\.net']
+sample = '<iframe src="https://www.etermin.net/acme"></iframe>'
+
+[[fp]]
+id = "timify"
+name = "TIMIFY"
+group = "business"
+category = "booking"
+html = ['timify\.com']
+sample = '<script src="https://widget.timify.com/js/widget.js"></script>'
+
+[[fp]]
+id = "reservio"
+name = "Reservio"
+group = "business"
+category = "booking"
+html = ['reservio\.com']
+sample = '<a href="https://acme.reservio.com">Book</a>'
+
+[[fp]]
+id = "appointlet"
+name = "Appointlet"
+group = "business"
+category = "booking"
+html = ['appointlet\.com']
+sample = '<script src="https://www.appointlet.com/s/embed.js"></script>'
+
+[[fp]]
+id = "youcanbook-me"
+name = "YouCanBook.me"
+group = "business"
+category = "booking"
+html = ['youcanbook\.me']
+sample = '<a href="https://acme.youcanbook.me">Book</a>'
+
+[[fp]]
+id = "hubspot-meetings"
+name = "HubSpot Meetings"
+group = "business"
+category = "booking"
+html = ['meetings\.hubspot\.com']
+sample = '<div class="meetings-iframe-container" data-src="https://meetings.hubspot.com/acme"></div>'
+
+[[fp]]
+id = "google-appointments"
+name = "Google Calendar Appointments"
+group = "business"
+category = "booking"
+html = ['calendar\.google\.com/calendar/appointments']
+sample = '<a href="https://calendar.google.com/calendar/appointments/schedules/abc">Book</a>'
+
+# Business: ordering and delivery
+
+[[fp]]
+id = "ubereats"
+name = "Uber Eats"
+group = "business"
+category = "ordering"
+html = ['ubereats\.com']
+sample = '<a href="https://www.ubereats.com/store/acme/123">Order on Uber Eats</a>'
+
+[[fp]]
+id = "deliveroo"
+name = "Deliveroo"
+group = "business"
+category = "ordering"
+html = ['deliveroo\.\w+']
+sample = '<a href="https://deliveroo.co.uk/menu/london/acme">Order on Deliveroo</a>'
+
+[[fp]]
+id = "thuisbezorgd"
+name = "Thuisbezorgd"
+group = "business"
+category = "ordering"
+html = ['thuisbezorgd\.nl']
+sample = '<a href="https://www.thuisbezorgd.nl/menu/acme">Bestellen</a>'
+
+[[fp]]
+id = "lieferando"
+name = "Lieferando"
+group = "business"
+category = "ordering"
+html = ['lieferando\.de']
+sample = '<a href="https://www.lieferando.de/speisekarte/acme">Bestellen</a>'
+
+[[fp]]
+id = "just-eat"
+name = "Just Eat"
+group = "business"
+category = "ordering"
+html = ['just-eat\.\w+', 'justeat\.\w+']
+sample = '<a href="https://www.just-eat.co.uk/restaurants-acme/menu">Order</a>'
+
+[[fp]]
+id = "swiggy"
+name = "Swiggy"
+group = "business"
+category = "ordering"
+html = ['swiggy\.com']
+sample = '<a href="https://www.swiggy.com/restaurants/acme-123">Order on Swiggy</a>'
+
+[[fp]]
+id = "zomato"
+name = "Zomato"
+group = "business"
+category = "ordering"
+html = ['zomato\.com']
+sample = '<a href="https://www.zomato.com/acme/order">Order on Zomato</a>'
+
+[[fp]]
+id = "doordash"
+name = "DoorDash"
+group = "business"
+category = "ordering"
+html = ['doordash\.com']
+sample = '<a href="https://www.doordash.com/store/acme-123/">Order on DoorDash</a>'
+
+[[fp]]
+id = "grubhub"
+name = "Grubhub"
+group = "business"
+category = "ordering"
+html = ['grubhub\.com']
+sample = '<a href="https://www.grubhub.com/restaurant/acme/123">Order on Grubhub</a>'
+
+[[fp]]
+id = "toasttab"
+name = "Toast"
+group = "business"
+category = "ordering"
+html = ['toasttab\.com']
+sample = '<a href="https://order.toasttab.com/online/acme">Order Online</a>'
+
+[[fp]]
+id = "order-online"
+name = "Order.online"
+group = "business"
+category = "ordering"
+html = ['order\.online']
+sample = '<a href="https://order.online/store/acme-123">Order Online</a>'
+
+[[fp]]
+id = "talabat"
+name = "Talabat"
+group = "business"
+category = "ordering"
+html = ['talabat\.com']
+sample = '<a href="https://www.talabat.com/uae/acme">Order on Talabat</a>'
+
+[[fp]]
+id = "menulog"
+name = "Menulog"
+group = "business"
+category = "ordering"
+html = ['menulog\.\w+']
+sample = '<a href="https://www.menulog.com.au/restaurants-acme/menu">Order on Menulog</a>'
+
+[[fp]]
+id = "skipthedishes"
+name = "SkipTheDishes"
+group = "business"
+category = "ordering"
+html = ['skipthedishes\.com']
+sample = '<a href="https://www.skipthedishes.com/acme">Order on Skip</a>'
+
+[[fp]]
+id = "gloria-food"
+name = "GloriaFood"
+group = "business"
+category = "ordering"
+html = ['gloriafood\.com']
+sample = '<script src="https://www.fbgcdn.com/embedder/js/ewm2.js"></script><span data-glf-cuid="abc" data-glf-ruid="def"></span><a href="https://www.gloriafood.com">Order</a>'
+
+[[fp]]
+id = "flipdish"
+name = "Flipdish"
+group = "business"
+category = "ordering"
+html = ['flipdish\.com']
+sample = '<script src="https://order.flipdish.com/widget.js"></script>'
+
+# Business: reviews
+
+[[fp]]
+id = "trustindex"
+name = "Trustindex"
+group = "business"
+category = "review"
+html = ['trustindex\.io']
+sample = '<script defer async src="https://cdn.trustindex.io/loader.js?12345"></script>'
+
+[[fp]]
+id = "elfsight"
+name = "Elfsight"
+group = "business"
+category = "review"
+html = ['elfsight\.com', 'apps\.elfsight\.com']
+sample = '<script src="https://static.elfsight.com/platform/platform.js" async></script>'
+
+[[fp]]
+id = "embedsocial"
+name = "EmbedSocial"
+group = "business"
+category = "review"
+html = ['embedsocial\.com']
+sample = '<script src="https://embedsocial.com/cdn/ht.js"></script>'
+
+[[fp]]
+id = "reviews-io"
+name = "REVIEWS.io"
+group = "business"
+category = "review"
+html = ['reviews\.io']
+sample = '<script src="https://widget.reviews.io/polaris/build.js"></script>'
+
+[[fp]]
+id = "trustpilot"
+name = "Trustpilot"
+group = "business"
+category = "review"
+html = ['trustpilot\.com']
+sample = '<script src="https://widget.trustpilot.com/bootstrap/v5/tp.widget.bootstrap.min.js" async></script>'
+
+[[fp]]
+id = "birdeye"
+name = "Birdeye"
+group = "business"
+category = "review"
+html = ['birdeye\.com']
+sample = '<script src="https://birdeye.com/embed/v6/123/1/123"></script>'
+
+[[fp]]
+id = "podium"
+name = "Podium"
+group = "business"
+category = "review"
+html = ['podium\.com']
+sample = '<script defer src="https://connect.podium.com/widget.js#ORG_TOKEN=abc"></script>'
+
+[[fp]]
+id = "feefo"
+name = "Feefo"
+group = "business"
+category = "review"
+html = ['feefo\.com']
+sample = '<script src="https://api.feefo.com/api/javascript/acme"></script>'
+
+[[fp]]
+id = "yotpo"
+name = "Yotpo"
+group = "business"
+category = "review"
+html = ['yotpo\.com']
+sample = '<script src="https://staticw2.yotpo.com/abc/widget.js"></script>'
+
+[[fp]]
+id = "judge-me"
+name = "Judge.me"
+group = "business"
+category = "review"
+html = ['judge\.me']
+sample = '<script src="https://cdn.judge.me/widget_preloader.js"></script>'
+
+[[fp]]
+id = "provenexpert"
+name = "ProvenExpert"
+group = "business"
+category = "review"
+html = ['provenexpert\.com']
+sample = '<a href="https://www.provenexpert.com/acme/">Reviews</a>'
+
+[[fp]]
+id = "kiyoh"
+name = "Kiyoh"
+group = "business"
+category = "review"
+html = ['kiyoh\.com', 'kiyoh\.nl']
+sample = '<a href="https://www.kiyoh.com/reviews/123/acme">Kiyoh</a>'
+
+[[fp]]
+id = "google-review-link"
+name = "Google Review Link"
+group = "business"
+category = "review"
+html = ['search\.google\.com/local/writereview', "g\\.page/[^\"' ]*/review", 'g\.co/kgs']
+sample = '<a href="https://search.google.com/local/writereview?placeid=ChIJ123">Leave a review</a>'
+
+# Business: maps
+
+[[fp]]
+id = "google-maps-embed"
+name = "Google Maps Embed"
+group = "business"
+category = "maps"
+html = ['google\.com/maps/embed', 'maps\.google\.\w+/maps\?', 'maps\.googleapis\.com/maps/api/js']
+sample = '<iframe src="https://www.google.com/maps/embed?pb=!1m18"></iframe>'
+
+[[fp]]
+id = "google-maps-link"
+name = "Google Maps Link"
+group = "business"
+category = "maps"
+html = ['google\.com/maps(?:/place|/dir|\?q=|/search)', 'goo\.gl/maps', 'maps\.app\.goo\.gl', 'g\.page/[A-Za-z0-9_-]+']
+sample = '<a href="https://maps.app.goo.gl/abc123">Directions</a>'
+
+[[fp]]
+id = "apple-maps-link"
+name = "Apple Maps Link"
+group = "business"
+category = "maps"
+html = ['maps\.apple\.com']
+sample = '<a href="https://maps.apple.com/?q=Acme">Directions</a>'
+
+[[fp]]
+id = "openstreetmap-embed"
+name = "OpenStreetMap Embed"
+group = "business"
+category = "maps"
+html = ['openstreetmap\.org/export/embed']
+sample = '<iframe src="https://www.openstreetmap.org/export/embed.html?bbox=0,0,1,1"></iframe>'
+
+[[fp]]
+id = "mapbox"
+name = "Mapbox"
+group = "business"
+category = "maps"
+html = ['api\.mapbox\.com']
+sample = '<script src="https://api.mapbox.com/mapbox-gl-js/v3.0.0/mapbox-gl.js"></script>'
+
+[[fp]]
+id = "leaflet"
+name = "Leaflet"
+group = "business"
+category = "maps"
+html = ['leafletjs\.com', 'unpkg\.com/leaflet', 'cdn\.jsdelivr\.net/npm/leaflet']
+sample = '<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>'
+
+# Business: messaging
+
+[[fp]]
+id = "whatsapp-link"
+name = "WhatsApp"
+group = "business"
+category = "messaging"
+html = ['wa\.me/', 'api\.whatsapp\.com/send', 'web\.whatsapp\.com/send', 'whatsapp://send']
+sample = '<a href="https://wa.me/31612345678">Chat on WhatsApp</a>'
+
+[[fp]]
+id = "facebook-messenger-link"
+name = "Facebook Messenger"
+group = "business"
+category = "messaging"
+html = ['m\.me/']
+sample = '<a href="https://m.me/acmebusiness">Message us</a>'
+
+[[fp]]
+id = "telegram-link"
+name = "Telegram"
+group = "business"
+category = "messaging"
+html = ['t\.me/']
+sample = '<a href="https://t.me/acmebusiness">Telegram</a>'

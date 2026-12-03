@@ -35,6 +35,7 @@ The fields match the `Page` struct in `src/model.rs`:
 - `custom_extract`: list of `--extract` matches on the page.
 - `from_seed`: listed seed URL this page was picked from when `--per-site-pages` is used, or `null`.
 - `tech`: list of detected technology and tracker hits (`id`, `name`, `group`, `category`, `version`, `evidence`), omitted when empty.
+- `business`: extracted business signals (`booking_tool`, `ordering_tool`, `review_widget`, `maps`, `messaging`, `tel_links`, `prices_found`, `price_samples`, `opening_hours`), omitted when empty.
 - `rendered`: post-JavaScript render metrics and links when `--render` is enabled (omitted when absent).
 - `cwv`: Chrome UX Report field data when `--crux-key` is used (omitted when absent).
 
