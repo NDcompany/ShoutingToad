@@ -1508,3 +1508,158 @@ fn wayback_list_prints_csv() {
     assert!(stdout.contains("one reader at a time"), "{stdout}");
     assert!(stdout.contains("sites you may ask about"), "{stdout}");
 }
+
+#[test]
+fn from_store_audits_without_network() {
+    let srv = Server::start(|b, _, _| {
+        let mut s = Site::new();
+        s.insert("/a".into(), Doc::good(b, "/a", "Page A").route());
+        s.insert("/b".into(), Doc::good(b, "/b", "Page B").route());
+        s
+    });
+    let dir = out_dir("from_store");
+    std::fs::create_dir_all(&dir).unwrap();
+    let urls_file = dir.join("urls.txt");
+    let url_a = srv.url("/a");
+    let url_b = srv.url("/b");
+    std::fs::write(&urls_file, format!("{url_a}\n{url_b}\n")).unwrap();
+
+    let store = dir.join("store");
+    let out1 = dir.join("out1");
+    let (code, stdout, stderr) = run(&[
+        "list",
+        urls_file.to_str().unwrap(),
+        "--save-html",
+        store.to_str().unwrap(),
+        "--out",
+        out1.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+
+    let reqs_a = srv.requests_to("/a");
+    let reqs_b = srv.requests_to("/b");
+    let total_reqs = srv.request_count();
+
+    let out2 = dir.join("out2");
+    let (code, stdout, stderr) = run(&[
+        "list",
+        urls_file.to_str().unwrap(),
+        "--from-store",
+        store.to_str().unwrap(),
+        "--out",
+        out2.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert_eq!(srv.requests_to("/a"), reqs_a);
+    assert_eq!(srv.requests_to("/b"), reqs_b);
+    assert_eq!(srv.request_count(), total_reqs);
+
+    let internal = std::fs::read_to_string(out2.join("internal.csv")).unwrap();
+    let mut lines = internal.lines();
+    let header: Vec<&str> = lines.next().unwrap().split(',').collect();
+    let status_col = header
+        .iter()
+        .position(|&h| h == "Status Code")
+        .expect("Status Code column");
+    for u in [&url_a, &url_b] {
+        let row: Vec<&str> = lines
+            .clone()
+            .find(|l| l.starts_with(&format!("{u},")))
+            .unwrap_or_else(|| panic!("missing {u} in internal.csv:\n{internal}"))
+            .split(',')
+            .collect();
+        assert_eq!(row[status_col], "200", "{u}");
+    }
+
+    let run_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out2.join("run.json")).unwrap()).unwrap();
+    assert_eq!(run_json["backend"], "saved-html");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wayback_list_mode_with_mock() {
+    let orig_url = "https://example.com/page";
+    let ts = "20190515120000";
+    let cdx_body = format!(
+        r#"[["urlkey","timestamp","original","mimetype","statuscode","digest","length"],["com,example)/page","{ts}","{orig_url}","text/html","200","D1","120"]]"#
+    );
+    let srv = Server::start(move |_, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/cdx/search/cdx".into(),
+            Route::new(200, "application/json", cdx_body),
+        );
+        s.insert(
+            format!("/web/{ts}id_/{orig_url}"),
+            Doc::good("https://example.com", "/page", "Archived Page")
+                .route()
+                .header("X-Archive-Orig-Content-Type", "text/html; charset=utf-8"),
+        );
+        s
+    });
+
+    let dir = out_dir("wayback_list_mode");
+    std::fs::create_dir_all(&dir).unwrap();
+    let urls_file = dir.join("urls.txt");
+    std::fs::write(&urls_file, format!("{orig_url}\n")).unwrap();
+
+    let out = dir.join("out");
+    let (code, stdout, stderr) = run_env(
+        &[
+            "list",
+            urls_file.to_str().unwrap(),
+            "--wayback",
+            "2019",
+            "--out",
+            out.to_str().unwrap(),
+            "--quiet",
+        ],
+        &[("SHOUTINGTOAD_ARCHIVE_BASE", &srv.base)],
+    );
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+
+    let internal = std::fs::read_to_string(out.join("internal.csv")).unwrap();
+    let mut lines = internal.lines();
+    let header: Vec<&str> = lines.next().unwrap().split(',').collect();
+    let status_col = header
+        .iter()
+        .position(|&h| h == "Status Code")
+        .expect("Status Code column");
+    let ts_col = header
+        .iter()
+        .position(|&h| h == "Archive Timestamp")
+        .expect("Archive Timestamp column");
+    assert_eq!(ts_col, header.len() - 1);
+    let row: Vec<&str> = lines
+        .find(|l| l.starts_with(&format!("{orig_url},")))
+        .unwrap_or_else(|| panic!("missing {orig_url} in internal.csv:\n{internal}"))
+        .split(',')
+        .collect();
+    assert_eq!(row[status_col], "200");
+    // The description holds commas, so the last field is read from the end.
+    assert_eq!(row[row.len() - 1], ts);
+
+    let run_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out.join("run.json")).unwrap()).unwrap();
+    assert_eq!(run_json["backend"], "wayback");
+    assert_eq!(run_json["settings"]["threads"], 1);
+
+    let (code, _, _) = run(&["list", urls_file.to_str().unwrap(), "--wayback", "abc"]);
+    assert_eq!(code, 1);
+
+    let (code, _, _) = run(&[
+        "list",
+        urls_file.to_str().unwrap(),
+        "--from-store",
+        "x",
+        "--wayback",
+        "2019",
+    ]);
+    assert_eq!(code, 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

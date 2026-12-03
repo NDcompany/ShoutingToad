@@ -46,5 +46,13 @@ println!("{} ({} bytes)", resp.status, resp.body.len());
 | Backend | Status | `head` behaviour | Missing page behaviour |
 |---|---|---|---|
 | `LiveBackend` | Done | Sends HTTP HEAD and returns an empty body | Returns HTTP 404, or `FetchError` if the host is unreachable |
-| `SavedHtml` | Coming in 1.1.0 | Answers like GET without the body | Returns `FetchError` when the URL is not in the store |
-| `Wayback` | Coming in 1.1.0 | Answers like GET without the body | Returns `FetchError` when no capture exists, or the archived status |
+| `SavedHtmlBackend` | Done | Answers like GET without the body | Returns HTTP 404 with reason `Not in the saved pages` and an empty body |
+| `WaybackBackend` | Done | Answers from the CDX row without fetching the capture | Returns HTTP 404 with reason `Not archived` and an empty body |
+
+### `SavedHtmlBackend` (`list --from-store <DIR>`)
+
+`SavedHtmlBackend` replays HTML pages previously saved by `--save-html`, reading `DIR/index.csv` and loading each gzip-compressed body from `DIR`. It makes no live network requests and skips `robots.txt`, sitemaps, and host checks. Unreadable body files return `FetchError` with `ErrorClass::LocalIo`.
+
+### `WaybackBackend` (`list --wayback <TS|YEAR>`)
+
+`WaybackBackend` looks up each listed URL's capture nearest the given timestamp (1 to 14 digits; a 4-digit year such as `2019` means `20190701000000`) via the Wayback Machine CDX API and fetches the raw `id_` capture without following redirects on archive.org. It makes no requests to the live site and skips `robots.txt`, sitemaps, and host checks. It runs with one reader at a time using polite defaults (20 CDX requests per minute and 60 capture fetches per minute), pauses on HTTP 429, and stops cleanly with exit code 4 after 3 consecutive 429 responses so the run can continue with `--resume`. Each matched capture keeps the original URL in `Page.url` and records its timestamp in the `Archive Timestamp` column of `internal.csv` (and `archive_url` / `archive_timestamp` in `pages.ndjson`).

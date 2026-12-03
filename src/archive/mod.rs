@@ -5,6 +5,7 @@
 
 pub mod cdx;
 pub mod pace;
+pub mod wayback;
 
 use std::fmt;
 use std::time::Duration;

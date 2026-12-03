@@ -175,6 +175,7 @@ pub fn internal_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -> io::
             "Price Samples",
             "Opening Hours",
             "Schema Types",
+            "Archive Timestamp",
         ])
         .copied()
         .collect::<Vec<_>>(),
@@ -279,6 +280,7 @@ pub fn internal_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -> io::
             &price_samples,
             &b.opening_hours,
             &schema_types,
+            &p.archive_timestamp.as_deref().unwrap_or(""),
         ])?;
     }
     out.finish()

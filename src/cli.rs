@@ -107,7 +107,9 @@ const OPT_VALIDATE_CRAWL: &str =
     "    --crawl <FILE>          Use a saved crawl (.shoutingtoad) instead of crawling";
 const OPT_LIST: &str =
     "    --per-site-pages <N>    Also fetch up to N key pages of each listed site (price, contact, booking...), found from its homepage links
-    --page-match <REGEX>    Link text or path words that pick the key pages, most wanted first (default: prices, booking, contact, about, team, services, menu words in several languages)";
+    --page-match <REGEX>    Link text or path words that pick the key pages, most wanted first (default: prices, booking, contact, about, team, services, menu words in several languages)
+    --from-store <DIR>      Audit pages saved with --save-html instead of fetching live
+    --wayback <TS|YEAR>     Audit each URL's Wayback Machine capture nearest TS (1 to 14 digits, or a 4-digit year); one reader at a time";
 
 const OUT_CRAWL: &str =
     "    crawl, list: report.html, issues.csv, issue_urls.csv, internal.csv, inlinks.csv,
@@ -350,6 +352,7 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
     let mut crux = crate::cwv::CruxConfig::default();
     let mut max_local_errors: f64 = 3.0;
     let mut page_match_set = false;
+    let mut threads_set = false;
 
     let mut it = args[1..].iter();
     while let Some(a) = it.next() {
@@ -366,7 +369,10 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
             "--out" => out = PathBuf::from(val("--out")?),
             "--max-urls" => cfg.max_urls = num(val("--max-urls")?, "--max-urls")?,
             "--max-depth" => cfg.max_depth = num(val("--max-depth")?, "--max-depth")?,
-            "--threads" => cfg.threads = num(val("--threads")?, "--threads")?.clamp(1, 64),
+            "--threads" => {
+                cfg.threads = num(val("--threads")?, "--threads")?.clamp(1, 64);
+                threads_set = true;
+            }
             "--delay" => cfg.delay_ms = num(val("--delay")?, "--delay")? as u64,
             "--timeout" => cfg.timeout_secs = num(val("--timeout")?, "--timeout")? as u64,
             "--user-agent" => cfg.user_agent = val("--user-agent")?,
@@ -427,6 +433,8 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
             "--rules" => rule_paths.push(PathBuf::from(val("--rules")?)),
             "--fingerprints" => cfg.fingerprints = val("--fingerprints")?,
             "--no-tech" => cfg.tech = false,
+            "--from-store" => cfg.from_store = val("--from-store")?,
+            "--wayback" => cfg.wayback = validate_ts(&val("--wayback")?, "--wayback")?,
             s if gate.option(s, &mut val)? => {}
             s if s.starts_with("--") => return Err(format!("unknown option '{s}'")),
             s => target = Some(s.to_string()),
@@ -438,6 +446,26 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
     }
     if page_match_set && cfg.per_site_pages == 0 {
         return Err("--page-match needs --per-site-pages".into());
+    }
+    let has_store = !cfg.from_store.trim().is_empty();
+    let has_wayback = !cfg.wayback.trim().is_empty();
+    if has_store && has_wayback {
+        return Err("--from-store and --wayback cannot be used together".into());
+    }
+    if !list_mode && has_store {
+        return Err("--from-store works with list only".into());
+    }
+    if !list_mode && has_wayback {
+        return Err("--wayback works with list only".into());
+    }
+    if has_wayback && cfg.threads > 1 {
+        if threads_set && !quiet {
+            eprintln!(
+                "Note: --wayback uses 1 thread (one reader at a time); ignoring --threads {}",
+                cfg.threads
+            );
+        }
+        cfg.threads = 1;
     }
     if resume && !list_mode {
         if !out.join("checkpoint.json").is_file() {
@@ -603,6 +631,13 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
             command.join(" ")
         );
     }
+    let backend_name = if has_store {
+        "saved-html"
+    } else if has_wayback {
+        "wayback"
+    } else {
+        "live"
+    };
     let mut run_json = serde_json::json!({
         "shoutingtoad": version,
         "fingerprints": fp_version,
@@ -610,6 +645,7 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "mode": if list_mode { "list" } else { "crawl" },
+        "backend": backend_name,
         "target": target,
         "seeds": seeds.len(),
         "settings": settings,
@@ -639,6 +675,7 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
         started: started_at,
         ..Default::default()
     };
+    let mut rate_limited = false;
     if !seeds.is_empty() {
         let handle = crawler::start(seeds, list_mode, cfg)?;
         if !quiet {
@@ -675,6 +712,9 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
                 Event::Finished => break,
             }
         }
+        rate_limited = handle
+            .rate_limited
+            .load(std::sync::atomic::Ordering::Relaxed);
     }
     drop(ndjson_writer);
     if resume {
@@ -978,7 +1018,10 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
     // ponytail: the process exits right after this; freeing millions of small allocations one
     // by one takes ~10s at 50k URLs, so leave it to the OS.
     std::mem::forget((crawl, audit));
-    let exit_code = if local_pct > max_local_errors {
+    let exit_code = if rate_limited {
+        eprintln!("Stopped by archive.org rate limits. Resume with --resume.");
+        4
+    } else if local_pct > max_local_errors {
         eprintln!(
             "Failing: {local_errors} of {local_total} URLs ({local_pct:.1}%) failed on our side (local network or DNS), above --max-local-errors {max_local_errors}%. Check the connection and run again."
         );

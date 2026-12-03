@@ -114,6 +114,10 @@ pub struct CdxQuery {
     pub statuses: StatusFilter,
     /// Optional CDX `collapse=` parameter.
     pub collapse: Option<String>,
+    /// Target timestamp for `sort=closest` (`closest=` parameter).
+    pub closest: Option<String>,
+    /// Optional CDX `sort=` parameter (for example `"closest"`).
+    pub sort: Option<String>,
     /// Rows requested per CDX page (default 5000).
     pub page_size: usize,
     /// Optional total row cap across all pages.
@@ -132,6 +136,8 @@ impl CdxQuery {
             to: None,
             statuses: StatusFilter::Ok200,
             collapse: None,
+            closest: None,
+            sort: None,
             page_size: 5000,
             max_rows: None,
             resume_key: None,
@@ -394,7 +400,7 @@ struct ParsedPage {
     resume_key: Option<String>,
 }
 
-fn sleep_backoff(attempt: usize, stop: &AtomicBool) -> Result<(), ArchiveError> {
+pub(crate) fn sleep_backoff(attempt: usize, stop: &AtomicBool) -> Result<(), ArchiveError> {
     let base_ms = 1000u64.saturating_mul(1u64 << attempt.min(10));
     let jitter_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -431,6 +437,12 @@ fn build_cdx_url(
         }
         if let Some(to) = q.to.as_deref().filter(|s| !s.is_empty()) {
             qp.append_pair("to", to);
+        }
+        if let Some(closest) = q.closest.as_deref().filter(|s| !s.is_empty()) {
+            qp.append_pair("closest", closest);
+        }
+        if let Some(sort) = q.sort.as_deref().filter(|s| !s.is_empty()) {
+            qp.append_pair("sort", sort);
         }
         qp.append_pair("output", "json");
         qp.append_pair("fl", CDX_FIELDS);

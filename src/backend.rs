@@ -5,10 +5,10 @@
 //! this trait so replay and archive backends can plug in without changing crawl
 //! or audit logic.
 //!
-//! Planned implementations:
+//! Implementations:
 //! - [`LiveBackend`]: live HTTP and HTTPS requests via `reqwest`.
-//! - `SavedHtml` (coming in this update): replay from a `--save-html` store.
-//! - `Wayback` (coming in this update): replay from Wayback Machine captures.
+//! - [`SavedHtmlBackend`]: replay from a `--save-html` store.
+//! - [`WaybackBackend`]: replay from Wayback Machine captures.
 //!
 //! ```no_run
 //! use shouting_toad::backend::{FetchBackend, FetchRequest, LiveBackend};
@@ -27,10 +27,15 @@ use crate::net::{classify, ErrorClass, FetchError};
 use crate::tls::TlsCert;
 use std::collections::HashMap;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+pub use crate::archive::wayback::{
+    WaybackBackend, ARCHIVE_TIMESTAMP_HEADER, ARCHIVE_URL_HEADER, SOURCE_HEADER,
+};
 
 pub(crate) const HTML_LIMIT: usize = 15 * 1024 * 1024;
 pub(crate) const ACCEPT_HTML: &str =
@@ -236,6 +241,148 @@ impl FetchBackend for LiveBackend {
     }
 }
 
+#[derive(Clone, Debug)]
+struct SavedRow {
+    status: u16,
+    content_type: String,
+    fetched_at: String,
+    file: String,
+}
+
+/// [`FetchBackend`] that replays HTML pages saved by `--save-html` without making network requests.
+pub struct SavedHtmlBackend {
+    dir: PathBuf,
+    rows: HashMap<String, SavedRow>,
+}
+
+impl SavedHtmlBackend {
+    /// Open a `--save-html` store directory and load its `index.csv` lookup table.
+    pub fn open(dir: &Path) -> Result<Self, String> {
+        let index = dir.join(crate::htmlstore::INDEX);
+        let text = std::fs::read_to_string(&index)
+            .map_err(|e| format!("could not read {}: {e}", index.display()))?;
+        let mut records =
+            crate::migrate::csv_records(text.trim_start_matches('\u{feff}')).into_iter();
+        let header = records
+            .next()
+            .ok_or_else(|| format!("{} is missing its header row", index.display()))?;
+        if header.len() < 8
+            || header[0].trim() != "url"
+            || header[1].trim() != "final_url"
+            || header[2].trim() != "status"
+            || header[7].trim() != "file"
+        {
+            return Err(format!("{} is missing a valid header row", index.display()));
+        }
+        let mut rows = HashMap::new();
+        for r in records {
+            if r.len() < 8 {
+                continue;
+            }
+            let status = r[2]
+                .trim()
+                .parse::<u16>()
+                .map_err(|_| format!("invalid status '{}' in {}", r[2], index.display()))?;
+            let row = SavedRow {
+                status,
+                content_type: r[3].clone(),
+                fetched_at: r[4].clone(),
+                file: r[7].clone(),
+            };
+            let url = r[0].clone();
+            let final_url = r[1].clone();
+            if !url.is_empty() {
+                rows.insert(url, row.clone());
+            }
+            if !final_url.is_empty() {
+                rows.entry(final_url).or_insert(row);
+            }
+        }
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            rows,
+        })
+    }
+
+    fn lookup(&self, url: &str) -> Option<&SavedRow> {
+        let try_key = |candidate: &str| -> Option<&SavedRow> {
+            if let Some(row) = self.rows.get(candidate) {
+                return Some(row);
+            }
+            if let Some(stripped) = candidate.strip_suffix('/') {
+                self.rows.get(stripped)
+            } else {
+                self.rows.get(&format!("{candidate}/"))
+            }
+        };
+        if let Ok(norm) = crate::crawler::normalize_url(url) {
+            if let Some(row) = try_key(norm.as_str()) {
+                return Some(row);
+            }
+        }
+        try_key(url)
+    }
+}
+
+impl FetchBackend for SavedHtmlBackend {
+    fn name(&self) -> &'static str {
+        "saved-html"
+    }
+
+    fn fetch(&self, req: &FetchRequest) -> Result<FetchResponse, FetchError> {
+        let t0 = Instant::now();
+        let Some(row) = self.lookup(req.url) else {
+            return Ok(FetchResponse {
+                status: 404,
+                reason: "Not in the saved pages".to_string(),
+                headers: vec![(SOURCE_HEADER.to_string(), "saved-html".to_string())],
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+                ..Default::default()
+            });
+        };
+
+        let mut body = if req.head {
+            Vec::new()
+        } else {
+            crate::htmlstore::load(&self.dir, &row.file).map_err(|e| FetchError {
+                msg: format!("{}: {e}", row.file),
+                class: ErrorClass::LocalIo,
+            })?
+        };
+        let transfer = body.len();
+        if body.len() > req.limit {
+            body.truncate(req.limit);
+        }
+
+        let mut headers = Vec::new();
+        if !row.content_type.is_empty() {
+            headers.push(("content-type".to_string(), row.content_type.clone()));
+        }
+        headers.push((SOURCE_HEADER.to_string(), "saved-html".to_string()));
+        headers.push((
+            "x-shoutingtoad-fetched-at".to_string(),
+            row.fetched_at.clone(),
+        ));
+
+        let reason = reqwest::StatusCode::from_u16(row.status)
+            .ok()
+            .and_then(|s| s.canonical_reason())
+            .unwrap_or("")
+            .to_string();
+
+        Ok(FetchResponse {
+            status: row.status,
+            reason,
+            headers,
+            version: String::new(),
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            body,
+            transfer,
+            encoding: String::new(),
+        })
+    }
+}
+
 pub(crate) fn decompress(encoding: &str, raw: Vec<u8>, limit: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let ok = match encoding {
@@ -399,5 +546,120 @@ mod tests {
         assert_eq!(resp.header("CONTENT-TYPE"), Some("text/html"));
         assert_eq!(resp.header("x-cache-status"), Some("HIT"));
         assert_eq!(resp.header("missing"), None);
+    }
+
+    fn temp_store_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("st-saved-backend-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn finds_exact_and_final_url() {
+        let dir = temp_store_dir("exact_and_final");
+        let store = crate::htmlstore::Store::open(dir.to_str().unwrap(), 5120).unwrap();
+        store
+            .save(
+                "https://example.com/old",
+                "https://example.com/new",
+                200,
+                "text/html; charset=utf-8",
+                b"<html><body>New</body></html>",
+            )
+            .unwrap();
+
+        let backend = SavedHtmlBackend::open(&dir).unwrap();
+        assert_eq!(backend.name(), "saved-html");
+
+        for target in [
+            "https://example.com/old",
+            "https://example.com/old/",
+            "https://example.com/new",
+            "https://example.com/new/",
+        ] {
+            let resp = backend.fetch(&FetchRequest::get(target)).unwrap();
+            assert_eq!(resp.status, 200, "{target}");
+            assert_eq!(
+                resp.header("content-type"),
+                Some("text/html; charset=utf-8")
+            );
+            assert_eq!(resp.header(SOURCE_HEADER), Some("saved-html"));
+            assert!(resp.header("x-shoutingtoad-fetched-at").is_some());
+            assert_eq!(resp.body, b"<html><body>New</body></html>");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_is_404() {
+        let dir = temp_store_dir("missing_404");
+        let store = crate::htmlstore::Store::open(dir.to_str().unwrap(), 5120).unwrap();
+        store
+            .save(
+                "https://example.com/",
+                "https://example.com/",
+                200,
+                "text/html",
+                b"<html>ok</html>",
+            )
+            .unwrap();
+
+        let backend = SavedHtmlBackend::open(&dir).unwrap();
+        let resp = backend
+            .fetch(&FetchRequest::get("https://example.com/absent"))
+            .unwrap();
+        assert_eq!(resp.status, 404);
+        assert_eq!(resp.reason, "Not in the saved pages");
+        assert!(resp.body.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn head_has_no_body() {
+        let dir = temp_store_dir("head_empty");
+        let store = crate::htmlstore::Store::open(dir.to_str().unwrap(), 5120).unwrap();
+        store
+            .save(
+                "https://example.com/page",
+                "https://example.com/page",
+                200,
+                "text/html",
+                b"<html><body>Body</body></html>",
+            )
+            .unwrap();
+
+        let backend = SavedHtmlBackend::open(&dir).unwrap();
+        let mut req = FetchRequest::get("https://example.com/page");
+        req.head = true;
+        let resp = backend.fetch(&req).unwrap();
+        assert_eq!(resp.status, 200);
+        assert!(resp.body.is_empty());
+        assert_eq!(resp.header(SOURCE_HEADER), Some("saved-html"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn limit_cuts_body() {
+        let dir = temp_store_dir("limit_cuts");
+        let store = crate::htmlstore::Store::open(dir.to_str().unwrap(), 5120).unwrap();
+        store
+            .save(
+                "https://example.com/big",
+                "https://example.com/big",
+                200,
+                "text/html",
+                b"0123456789abcdef",
+            )
+            .unwrap();
+
+        let backend = SavedHtmlBackend::open(&dir).unwrap();
+        let mut req = FetchRequest::get("https://example.com/big");
+        req.limit = 6;
+        let resp = backend.fetch(&req).unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"012345");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

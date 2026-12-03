@@ -1,7 +1,8 @@
 //! Multi-threaded spider. Fetches URLs, parses HTML and streams [`Page`]s out.
 
 use crate::backend::{
-    FetchBackend, FetchRequest, FetchResponse, LiveBackend, ACCEPT_HTML, HTML_LIMIT,
+    FetchBackend, FetchRequest, FetchResponse, LiveBackend, SavedHtmlBackend, WaybackBackend,
+    ACCEPT_HTML, ARCHIVE_TIMESTAMP_HEADER, ARCHIVE_URL_HEADER, HTML_LIMIT,
 };
 use crate::hosts::{host_key, HostTable};
 use crate::model::{Page, RobotsInfo, RobotsRow, SiteInfo, SitemapInfo, Source};
@@ -84,6 +85,10 @@ pub struct Config {
     pub tech: bool,
     /// Extra technology fingerprints TOML file; empty = built-in only.
     pub fingerprints: String,
+    /// Folder created by `--save-html` to replay instead of fetching live; empty = off.
+    pub from_store: String,
+    /// Wayback Machine timestamp (1 to 14 digits) to replay instead of fetching live; empty = off.
+    pub wayback: String,
     /// First page id assigned by [`Shared::ids`] (used when resuming).
     #[serde(skip)]
     pub first_id: usize,
@@ -130,6 +135,8 @@ impl Default for Config {
             page_match: DEFAULT_PAGE_MATCH.to_string(),
             tech: true,
             fingerprints: String::new(),
+            from_store: String::new(),
+            wayback: String::new(),
             first_id: 1,
             checkpoint: String::new(),
             checkpoint_every: 1000,
@@ -170,6 +177,7 @@ pub struct Handle {
     pub rx: Receiver<Event>,
     pub stop: Arc<AtomicBool>,
     pub pause: Arc<AtomicBool>,
+    pub rate_limited: Arc<AtomicBool>,
 }
 
 pub fn normalize_url(raw: &str) -> Result<Url, String> {
@@ -272,11 +280,13 @@ impl Queue {
 struct Shared {
     cfg: Config,
     list_mode: bool,
+    replay: bool,
     backend: Box<dyn FetchBackend>,
     queue: Mutex<Queue>,
     cv: Condvar,
     stop: Arc<AtomicBool>,
     pause: Arc<AtomicBool>,
+    rate_limited: Arc<AtomicBool>,
     hosts: Arc<HostTable>,
     delay: Duration,
     ids: AtomicUsize,
@@ -449,7 +459,19 @@ fn pick_key_pages(
 }
 
 /// Start a crawl. `list_mode` audits exactly the given URLs without following links.
-pub fn start(seeds: Vec<String>, list_mode: bool, cfg: Config) -> Result<Handle, String> {
+pub fn start(seeds: Vec<String>, list_mode: bool, mut cfg: Config) -> Result<Handle, String> {
+    let has_store = !cfg.from_store.trim().is_empty();
+    let has_wayback = !cfg.wayback.trim().is_empty();
+    if has_store && has_wayback {
+        return Err("--from-store and --wayback cannot be used together".into());
+    }
+    if has_store && !list_mode {
+        return Err("--from-store works with list only".into());
+    }
+    if has_wayback && !list_mode {
+        return Err("--wayback works with list only".into());
+    }
+
     let mut urls = Vec::new();
     for s in seeds.iter().filter(|s| !s.trim().is_empty()) {
         urls.push(normalize_url(s)?);
@@ -457,15 +479,6 @@ pub fn start(seeds: Vec<String>, list_mode: bool, cfg: Config) -> Result<Handle,
     if urls.is_empty() {
         return Err("Enter at least one URL to crawl".into());
     }
-    let client = reqwest::blocking::Client::builder()
-        .user_agent(cfg.user_agent.clone())
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(cfg.timeout_secs.max(1)))
-        .connect_timeout(Duration::from_secs(cfg.timeout_secs.clamp(1, 15)))
-        .pool_max_idle_per_host(cfg.threads.max(1))
-        .tls_info(true)
-        .build()
-        .map_err(|e| format!("Could not create HTTP client: {e}"))?;
 
     let root_domain = site_host(urls[0].host_str().unwrap_or(""));
     let internal_hosts: HashSet<String> = urls
@@ -476,6 +489,7 @@ pub fn start(seeds: Vec<String>, list_mode: bool, cfg: Config) -> Result<Handle,
     let (tx, rx) = channel();
     let stop = Arc::new(AtomicBool::new(false));
     let pause = Arc::new(AtomicBool::new(false));
+    let rate_limited = Arc::new(AtomicBool::new(false));
     let first_id = cfg.first_id.max(1);
     let fingerprints = if cfg.tech {
         let fp = if cfg.fingerprints.trim().is_empty() {
@@ -488,9 +502,50 @@ pub fn start(seeds: Vec<String>, list_mode: bool, cfg: Config) -> Result<Handle,
         None
     };
     let delay = Duration::from_millis(cfg.delay_ms);
-    let backend = LiveBackend::new(client, cfg.timeout_secs, delay, stop.clone());
-    let hosts = backend.hosts.clone();
-    let tls = backend.tls.clone();
+    let replay = has_store || has_wayback;
+    if has_wayback && cfg.threads > 1 {
+        let _ = tx.send(Event::Log(format!(
+            "Wayback replay uses 1 thread (one reader at a time); ignoring --threads {}",
+            cfg.threads
+        )));
+        cfg.threads = 1;
+    }
+    type Parts = (
+        Box<dyn FetchBackend>,
+        Arc<HostTable>,
+        Arc<Mutex<HashMap<String, crate::tls::TlsCert>>>,
+    );
+    let (backend, hosts, tls): Parts = if has_store {
+        let b = SavedHtmlBackend::open(std::path::Path::new(cfg.from_store.trim()))?;
+        (
+            Box::new(b),
+            Arc::new(HostTable::default()),
+            Arc::new(Mutex::new(HashMap::new())),
+        )
+    } else if has_wayback {
+        let client = crate::archive::archive_client(&cfg.user_agent, cfg.timeout_secs);
+        let pacers = Arc::new(crate::archive::pace::ArchivePacers::default());
+        let b = WaybackBackend::new(client, pacers, stop.clone(), cfg.wayback.trim());
+        (
+            Box::new(b),
+            Arc::new(HostTable::default()),
+            Arc::new(Mutex::new(HashMap::new())),
+        )
+    } else {
+        let client = reqwest::blocking::Client::builder()
+            .user_agent(cfg.user_agent.clone())
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(cfg.timeout_secs.max(1)))
+            .connect_timeout(Duration::from_secs(cfg.timeout_secs.clamp(1, 15)))
+            .pool_max_idle_per_host(cfg.threads.max(1))
+            .tls_info(true)
+            .build()
+            .map_err(|e| format!("Could not create HTTP client: {e}"))?;
+        let b = LiveBackend::new(client, cfg.timeout_secs, delay, stop.clone());
+        let hosts = b.hosts.clone();
+        let tls = b.tls.clone();
+        (Box::new(b), hosts, tls)
+    };
     let shared = Arc::new(Shared {
         include: opt_regex(&cfg.include, "Include")?,
         exclude: opt_regex(&cfg.exclude, "Exclude")?,
@@ -509,7 +564,8 @@ pub fn start(seeds: Vec<String>, list_mode: bool, cfg: Config) -> Result<Handle,
         delay,
         cfg,
         list_mode,
-        backend: Box::new(backend),
+        replay,
+        backend,
         queue: Mutex::new(Queue {
             jobs: VecDeque::new(),
             delayed: BinaryHeap::new(),
@@ -522,6 +578,7 @@ pub fn start(seeds: Vec<String>, list_mode: bool, cfg: Config) -> Result<Handle,
         cv: Condvar::new(),
         stop: stop.clone(),
         pause: pause.clone(),
+        rate_limited: rate_limited.clone(),
         hosts,
         ids: AtomicUsize::new(first_id),
         crawled: AtomicUsize::new(0),
@@ -539,7 +596,12 @@ pub fn start(seeds: Vec<String>, list_mode: bool, cfg: Config) -> Result<Handle,
     });
 
     thread::spawn(move || run(shared, urls));
-    Ok(Handle { rx, stop, pause })
+    Ok(Handle {
+        rx,
+        stop,
+        pause,
+        rate_limited,
+    })
 }
 
 /// Closes the browser however the crawl ends (finished, stopped or a panic).
@@ -586,14 +648,21 @@ fn run(sh: Arc<Shared>, seeds: Vec<Url>) {
             }
         })
     });
-    let setup = {
-        let (sh, start) = (sh.clone(), seeds[0].clone());
-        thread::spawn(move || site_setup(&sh, &start))
-    };
-    let setup = if wait_or_stop(&sh, std::slice::from_ref(&setup)) {
-        setup.join().ok()
-    } else {
+    let setup = if sh.replay {
         None
+    } else {
+        let (sh, start) = (sh.clone(), seeds[0].clone());
+        Some(thread::spawn(move || site_setup(&sh, &start)))
+    };
+    let setup = match setup {
+        Some(h) => {
+            if wait_or_stop(&sh, std::slice::from_ref(&h)) {
+                h.join().ok()
+            } else {
+                None
+            }
+        }
+        None => Some((SiteInfo::default(), Vec::new())),
     };
     let launched = launch.is_none_or(|l| wait_or_stop(&sh, std::slice::from_ref(&l)));
     let Some((mut site, sitemap_urls)) = setup.filter(|_| launched) else {
@@ -628,7 +697,7 @@ fn run(sh: Arc<Shared>, seeds: Vec<Url>) {
     run_workers(&sh);
 
     // Phase 2: sitemap URLs the link crawl never reached (orphan candidates).
-    if sh.cfg.crawl_sitemaps && !sh.stop.load(Ordering::Relaxed) {
+    if sh.cfg.crawl_sitemaps && !sh.replay && !sh.stop.load(Ordering::Relaxed) {
         let mut q = sh.queue.lock().unwrap();
         for u in &sitemap_urls {
             if q.full(sh.cfg.max_urls) {
@@ -654,7 +723,7 @@ fn run(sh: Arc<Shared>, seeds: Vec<Url>) {
             let _ = sh
                 .tx
                 .send(Event::Log(format!("Retry pass: {} URLs", held.len())));
-            if has_local {
+            if has_local && !sh.replay {
                 let deadline = Instant::now() + Duration::from_secs(10);
                 while !sh.stop.load(Ordering::Relaxed) && Instant::now() < deadline {
                     thread::sleep(Duration::from_millis(200));
@@ -716,7 +785,7 @@ fn run(sh: Arc<Shared>, seeds: Vec<Url>) {
     site.tls.sort_by(|a, b| a.host.cmp(&b.host));
     let _ = sh.tx.send(Event::Site(Box::new(site.clone())));
     // List mode audits given URLs (often old, redirecting ones): no "site" to test bots on.
-    if sh.cfg.ai_bots && !sh.list_mode && !sh.stop.load(Ordering::Relaxed) {
+    if sh.cfg.ai_bots && !sh.list_mode && !sh.replay && !sh.stop.load(Ordering::Relaxed) {
         ai_phase(&sh, site, &seeds[0]);
     }
     if !sh.cfg.checkpoint.is_empty() {
@@ -978,6 +1047,15 @@ fn worker(sh: Arc<Shared>) {
                     page.status_text = "Internal error while processing this URL".into();
                     (page, Vec::new())
                 });
+        if sh.replay && page.error_class == Some(crate::net::ErrorClass::RateLimited) {
+            sh.rate_limited.store(true, Ordering::Relaxed);
+            sh.stop.store(true, Ordering::Relaxed);
+            let mut q = sh.queue.lock().unwrap();
+            q.in_flight.retain(|(id, ..)| *id != flight_id);
+            q.active -= 1;
+            sh.cv.notify_all();
+            return;
+        }
         if !sh.stop.load(Ordering::Relaxed) {
             let is_local = page.error_class.is_some_and(|c| c.is_local());
             let is_bot_check = page.error_class == Some(crate::net::ErrorClass::BotCheck);
@@ -1550,7 +1628,7 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
         return (page, found);
     };
 
-    if internal && sh.cfg.respect_robots {
+    if !sh.replay && internal && sh.cfg.respect_robots {
         if let Some(rules) = robots_for(sh, &url) {
             if !rules.is_allowed(&path_and_query(&url), &sh.cfg.robots_agent()) {
                 page.blocked_by_robots = true;
@@ -1604,6 +1682,8 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
         }
     };
     fill_response(&mut page, &resp, &url);
+    page.archive_url = header(&resp.headers, ARCHIVE_URL_HEADER);
+    page.archive_timestamp = header(&resp.headers, ARCHIVE_TIMESTAMP_HEADER);
     // Only statuses a bot check answers with: a contact form with reCAPTCHA on a 404 page is
     // still a broken page.
     let bot_check = if matches!(resp.status, 403 | 429 | 503)
@@ -1825,6 +1905,7 @@ mod tests {
                 ..Default::default()
             },
             list_mode: false,
+            replay: false,
             backend: Box::new(backend),
             queue: Mutex::new(Queue {
                 jobs: VecDeque::new(),
@@ -1838,6 +1919,7 @@ mod tests {
             cv: Condvar::new(),
             stop,
             pause: Arc::new(AtomicBool::new(false)),
+            rate_limited: Arc::new(AtomicBool::new(false)),
             hosts,
             delay: Duration::ZERO,
             ids: AtomicUsize::new(1),

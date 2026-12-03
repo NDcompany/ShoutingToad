@@ -1056,6 +1056,8 @@ fn takes_value(opt: &str) -> bool {
             | "--per-site-pages"
             | "--page-match"
             | "--fingerprints"
+            | "--from-store"
+            | "--wayback"
     )
 }
 

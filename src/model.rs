@@ -296,6 +296,12 @@ pub struct Page {
     /// Listed seed URL this page was picked from when `--per-site-pages` is used.
     #[serde(default)]
     pub from_seed: Option<String>,
+    /// Raw archive playback URL when fetched from an archive replay backend.
+    #[serde(default)]
+    pub archive_url: Option<String>,
+    /// Capture timestamp when fetched from an archive replay backend.
+    #[serde(default)]
+    pub archive_timestamp: Option<String>,
     /// Detected technologies and trackers on HTML pages.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tech: Vec<TechHit>,
