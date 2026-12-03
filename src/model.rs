@@ -208,6 +208,9 @@ pub struct Page {
     pub html: Option<Box<HtmlData>>,
     pub custom_search_hits: usize,
     pub custom_extract: Vec<String>,
+    /// Listed seed URL this page was picked from when `--per-site-pages` is used.
+    #[serde(default)]
+    pub from_seed: Option<String>,
     /// After JavaScript rendering (only when rendering was on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rendered: Option<Box<crate::render::Rendered>>,

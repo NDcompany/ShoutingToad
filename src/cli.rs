@@ -101,6 +101,9 @@ const OPT_COMPARE: &str =
 const OPT_COMPARE_NOTE: &str = "    compare also takes --fail-on-new, --summary-md and --badge.";
 const OPT_VALIDATE_CRAWL: &str =
     "    --crawl <FILE>          Use a saved crawl (.shoutingtoad) instead of crawling";
+const OPT_LIST: &str =
+    "    --per-site-pages <N>    Also fetch up to N key pages of each listed site (price, contact, booking...), found from its homepage links
+    --page-match <REGEX>    Link text or path words that pick the key pages, most wanted first (default: prices, booking, contact, about, team, services, menu words in several languages)";
 
 const OUT_CRAWL: &str =
     "    crawl, list: report.html, issues.csv, issue_urls.csv, internal.csv, inlinks.csv,
@@ -149,7 +152,7 @@ fn help_text(cmd: Option<&str>) -> String {
             "USAGE:\n{USAGE_CRAWL}\n\nOPTIONS:\n{opts}\n\nOUTPUT FILES:\n{OUT_CRAWL}\n{OUT_COMPARE}\n\n{EXIT_CODES}\n\n{EXAMPLES}"
         ),
         Some("list") => format!(
-            "USAGE:\n{USAGE_LIST}\n\nOPTIONS:\n{opts}\n\nOUTPUT FILES:\n{OUT_CRAWL}\n{OUT_COMPARE}\n\n{EXIT_CODES}\n\n{EXAMPLES}"
+            "USAGE:\n{USAGE_LIST}\n\nOPTIONS:\n{opts}\n{OPT_LIST}\n\nOUTPUT FILES:\n{OUT_CRAWL}\n{OUT_COMPARE}\n\n{EXIT_CODES}\n\n{EXAMPLES}"
         ),
         Some("compare") => format!(
             "USAGE:\n{USAGE_COMPARE}\n\nOPTIONS:\n{OPT_OUT}\n{OPT_COMPARE}\n\nOUTPUT FILES:\n{OUT_COMPARE}\n\n{EXIT_CODES}"
@@ -166,7 +169,7 @@ fn help_text(cmd: Option<&str>) -> String {
         Some("checks") => format!("USAGE:\n{USAGE_CHECKS}\n\n{EXIT_CODES}"),
         Some("rules") => format!("USAGE:\n{USAGE_RULES}\n\n{EXIT_CODES}"),
         _ => format!(
-            "{HEADER}\n\nUSAGE:\n{USAGE_DESKTOP}\n{USAGE_CRAWL}\n{USAGE_LIST}\n{USAGE_COMPARE}\n{USAGE_MIGRATE}\n{USAGE_VALIDATE}\n{USAGE_REEXTRACT}\n{USAGE_CHECKS}\n{USAGE_RULES}\n{USAGE_META}\n\nOPTIONS:\n{opts}\n\n{OPT_COMPARE_NOTE}\n\nOUTPUT FILES:\n{OUT_CRAWL}\n{OUT_COMPARE}\n{OUT_MIGRATE}\n{OUT_VALIDATE}\n{OUT_REEXTRACT}\n\n{EXIT_CODES}\n\n{EXAMPLES}"
+            "{HEADER}\n\nUSAGE:\n{USAGE_DESKTOP}\n{USAGE_CRAWL}\n{USAGE_LIST}\n{USAGE_COMPARE}\n{USAGE_MIGRATE}\n{USAGE_VALIDATE}\n{USAGE_REEXTRACT}\n{USAGE_CHECKS}\n{USAGE_RULES}\n{USAGE_META}\n\nOPTIONS:\n{opts}\n{OPT_LIST}\n\n{OPT_COMPARE_NOTE}\n\nOUTPUT FILES:\n{OUT_CRAWL}\n{OUT_COMPARE}\n{OUT_MIGRATE}\n{OUT_VALIDATE}\n{OUT_REEXTRACT}\n\n{EXIT_CODES}\n\n{EXAMPLES}"
         ),
     }
 }
@@ -318,6 +321,7 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
     let mut target: Option<String> = None;
     let mut crux = crate::cwv::CruxConfig::default();
     let mut max_local_errors: f64 = 3.0;
+    let mut page_match_set = false;
 
     let mut it = args[1..].iter();
     while let Some(a) = it.next() {
@@ -383,6 +387,13 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
             "--exports" => exports_filter = Some(parse_exports(&val("--exports")?)?),
             "--timings" => timings = true,
             "--resume" => resume = true,
+            "--per-site-pages" => {
+                cfg.per_site_pages = num(val("--per-site-pages")?, "--per-site-pages")?
+            }
+            "--page-match" => {
+                cfg.page_match = val("--page-match")?;
+                page_match_set = true;
+            }
             "--fail-on" => fail_on = Some(compare::parse_level(&val("--fail-on")?)?),
             "--fail-on-check" => fail_check_ids.push(val("--fail-on-check")?),
             "--rules" => rule_paths.push(PathBuf::from(val("--rules")?)),
@@ -392,6 +403,12 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
         }
     }
     gate.check()?;
+    if !list_mode && (cfg.per_site_pages > 0 || page_match_set) {
+        return Err("--per-site-pages works with list only".into());
+    }
+    if page_match_set && cfg.per_site_pages == 0 {
+        return Err("--page-match needs --per-site-pages".into());
+    }
     if resume && !list_mode {
         if !out.join("checkpoint.json").is_file() {
             return Err(format!(

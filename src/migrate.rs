@@ -1053,6 +1053,8 @@ fn takes_value(opt: &str) -> bool {
             | "--max-local-errors"
             | "--format"
             | "--exports"
+            | "--per-site-pages"
+            | "--page-match"
     )
 }
 

@@ -865,3 +865,191 @@ fn exports_filter() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn per_site_pages_fetches_key_pages() {
+    let srv = Server::start(|b, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/".into(),
+            Doc::good(b, "/", "Home")
+                .body(r#"<nav><a href="/pricing">Pricing</a> <a href="/contact">Contact</a> <a href="/blog">Blog</a></nav>"#)
+                .route(),
+        );
+        s.insert(
+            "/other-home".into(),
+            Doc::good(b, "/other-home", "Other Home")
+                .body(r#"<nav><a href="/book">Book now</a></nav>"#)
+                .route(),
+        );
+        s.insert(
+            "/pricing".into(),
+            Doc::good(b, "/pricing", "Pricing").route(),
+        );
+        s.insert(
+            "/contact".into(),
+            Doc::good(b, "/contact", "Contact").route(),
+        );
+        s.insert("/book".into(), Doc::good(b, "/book", "Book").route());
+        s.insert("/blog".into(), Doc::good(b, "/blog", "Blog").route());
+        s
+    });
+
+    let dir = out_dir("per_site_pages");
+    std::fs::create_dir_all(&dir).unwrap();
+    let urls_file = dir.join("urls.txt");
+    std::fs::write(
+        &urls_file,
+        format!("{}\n{}\n", srv.url("/"), srv.url("/other-home")),
+    )
+    .unwrap();
+
+    // Without --per-site-pages: none of /pricing, /contact, /book are fetched.
+    let out_plain = dir.join("plain");
+    let (code, stdout, stderr) = run(&[
+        "list",
+        urls_file.to_str().unwrap(),
+        "--out",
+        out_plain.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let plain_crawl = Crawl::load(&out_plain.join("crawl.shoutingtoad")).unwrap();
+    for path in ["/pricing", "/contact", "/book"] {
+        assert!(
+            !plain_crawl.pages.iter().any(|p| p.url == srv.url(path)),
+            "plain list must not fetch {path}"
+        );
+    }
+
+    // With --per-site-pages 2: fetches /pricing, /contact, /book with From Seed set.
+    let out_psp = dir.join("psp");
+    let (code, stdout, stderr) = run(&[
+        "list",
+        urls_file.to_str().unwrap(),
+        "--per-site-pages",
+        "2",
+        "--out",
+        out_psp.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let psp_crawl = Crawl::load(&out_psp.join("crawl.shoutingtoad")).unwrap();
+    for path in ["/pricing", "/contact", "/book"] {
+        assert!(
+            psp_crawl
+                .pages
+                .iter()
+                .any(|p| p.url == srv.url(path) && p.status == 200),
+            "missing key page {path}"
+        );
+    }
+    assert!(
+        !psp_crawl.pages.iter().any(|p| p.url == srv.url("/blog")),
+        "must not fetch /blog"
+    );
+
+    let parse_row = |line: &str| -> Vec<String> {
+        let (mut cells, mut cur, mut quoted) = (Vec::new(), String::new(), false);
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            match (c, quoted) {
+                ('"', true) if chars.peek() == Some(&'"') => {
+                    cur.push('"');
+                    chars.next();
+                }
+                ('"', _) => quoted = !quoted,
+                (',', false) => cells.push(std::mem::take(&mut cur)),
+                _ => cur.push(c),
+            }
+        }
+        cells.push(cur);
+        cells
+    };
+    let csv = std::fs::read_to_string(out_psp.join("internal.csv")).unwrap();
+    let mut lines = csv.lines();
+    let headers = parse_row(lines.next().unwrap());
+    let from_seed_idx = headers
+        .iter()
+        .position(|h| h == "From Seed")
+        .expect("internal.csv must have From Seed column");
+    assert_eq!(
+        headers.last().map(String::as_str),
+        Some("From Seed"),
+        "From Seed must be the last column"
+    );
+    let mut from_seed_by_url = std::collections::HashMap::new();
+    for line in lines {
+        let cols = parse_row(line);
+        from_seed_by_url.insert(
+            cols[0].clone(),
+            cols.get(from_seed_idx).cloned().unwrap_or_default(),
+        );
+    }
+    assert_eq!(
+        from_seed_by_url.get(&srv.url("/")).map(String::as_str),
+        Some("")
+    );
+    assert_eq!(
+        from_seed_by_url
+            .get(&srv.url("/other-home"))
+            .map(String::as_str),
+        Some("")
+    );
+    assert_eq!(
+        from_seed_by_url
+            .get(&srv.url("/pricing"))
+            .map(String::as_str),
+        Some(srv.url("/").as_str())
+    );
+    assert_eq!(
+        from_seed_by_url
+            .get(&srv.url("/contact"))
+            .map(String::as_str),
+        Some(srv.url("/").as_str())
+    );
+    assert_eq!(
+        from_seed_by_url.get(&srv.url("/book")).map(String::as_str),
+        Some(srv.url("/other-home").as_str())
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn per_site_pages_rejects_crawl_and_bad_regex() {
+    let dir = out_dir("per_site_pages_err");
+    std::fs::create_dir_all(&dir).unwrap();
+    let urls_file = dir.join("urls.txt");
+    std::fs::write(&urls_file, "http://127.0.0.1:1/\n").unwrap();
+
+    let (code, _, stderr) = run(&["crawl", "http://127.0.0.1:1/", "--per-site-pages", "2"]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(
+        stderr.contains("--per-site-pages works with list only"),
+        "{stderr}"
+    );
+
+    let (code, _, stderr) = run(&[
+        "list",
+        urls_file.to_str().unwrap(),
+        "--per-site-pages",
+        "2",
+        "--page-match",
+        "(",
+    ]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(
+        stderr.contains("--page-match is not a valid regex"),
+        "{stderr}"
+    );
+
+    let (code, _, stderr) = run(&["list", urls_file.to_str().unwrap(), "--page-match", "price"]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(
+        stderr.contains("--page-match needs --per-site-pages"),
+        "{stderr}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

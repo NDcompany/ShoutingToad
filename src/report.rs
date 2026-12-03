@@ -162,6 +162,7 @@ pub fn internal_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -> io::
             "Final Status",
             "Meta Refresh URL",
             "Meta Refresh Delay",
+            "From Seed",
         ])
         .copied()
         .collect::<Vec<_>>(),
@@ -231,6 +232,7 @@ pub fn internal_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -> io::
             &final_status,
             &mr_url,
             &mr_delay,
+            &p.from_seed.as_deref().unwrap_or(""),
         ])?;
     }
     out.finish()

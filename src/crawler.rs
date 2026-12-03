@@ -21,6 +21,8 @@ pub const DEFAULT_UA: &str = concat!(
     "; +https://github.com/NDcompany/ShoutingToad)"
 );
 
+pub const DEFAULT_PAGE_MATCH: &str = "price|pricing|prices|rates|tarief|tarieven|preise|preis|prix|tarifs|precios|prezzi|book|booking|appointment|reserv|contact|about|team|services|menu";
+
 const HTML_LIMIT: usize = 15 * 1024 * 1024;
 const RESOURCE_LIMIT: usize = 25 * 1024 * 1024;
 const MAX_SITEMAPS: usize = 200;
@@ -72,6 +74,10 @@ pub struct Config {
     pub max_retry_after_secs: u64,
     /// Retry rate-limited URLs once more at the end of the crawl.
     pub retry_pass: bool,
+    /// Number of key pages to fetch per listed homepage (0 = off).
+    pub per_site_pages: usize,
+    /// Regex alternatives (most wanted first) to pick key pages in list mode.
+    pub page_match: String,
     /// First page id assigned by [`Shared::ids`] (used when resuming).
     #[serde(skip)]
     pub first_id: usize,
@@ -114,6 +120,8 @@ impl Default for Config {
             render_tabs: 4,
             max_retry_after_secs: 300,
             retry_pass: true,
+            per_site_pages: 0,
+            page_match: DEFAULT_PAGE_MATCH.to_string(),
             first_id: 1,
             checkpoint: String::new(),
             checkpoint_every: 1000,
@@ -183,6 +191,7 @@ struct Job {
     source: Source,
     /// First URL of the redirect chain that led here; empty when this job starts one.
     origin: String,
+    from_seed: Option<String>,
     hops: u8,
     tries: u8,
     retries: u8,
@@ -196,6 +205,7 @@ impl Job {
             depth,
             source,
             origin,
+            from_seed: None,
             hops: 0,
             tries: 0,
             retries: 0,
@@ -273,6 +283,7 @@ struct Shared {
     exclude: Option<Regex>,
     custom_search: Option<Regex>,
     custom_extract: Option<Regex>,
+    page_match: Vec<Regex>,
     html_store: Option<crate::htmlstore::Store>,
     ai_sample: crate::ai_search::Sampler,
     /// Rule-pack tests evaluated at parse time, fixed for the whole crawl.
@@ -291,6 +302,141 @@ fn opt_regex(pattern: &str, what: &str) -> Result<Option<Regex>, String> {
     Regex::new(pattern.trim())
         .map(Some)
         .map_err(|e| format!("{what} pattern is not a valid regex: {e}"))
+}
+
+fn split_alternatives(pattern: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    let mut in_class = false;
+    let mut escaped = false;
+    for (i, c) in pattern.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            continue;
+        }
+        if in_class {
+            if c == ']' {
+                in_class = false;
+            }
+            continue;
+        }
+        match c {
+            '[' => in_class = true,
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            '|' if depth == 0 => {
+                out.push(&pattern[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&pattern[start..]);
+    out
+}
+
+fn compile_page_match(pattern: &str) -> Result<Vec<Regex>, String> {
+    let pat = pattern.trim();
+    if pat.is_empty() {
+        return Ok(Vec::new());
+    }
+    regex::RegexBuilder::new(pat)
+        .case_insensitive(true)
+        .build()
+        .map_err(|e| format!("--page-match is not a valid regex: {e}"))?;
+    split_alternatives(pat)
+        .into_iter()
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            regex::RegexBuilder::new(p)
+                .case_insensitive(true)
+                .build()
+                .map_err(|e| format!("--page-match is not a valid regex: {e}"))
+        })
+        .collect()
+}
+
+fn pick_key_pages(
+    links: &[crate::model::Link],
+    page_url: &Url,
+    alternatives: &[Regex],
+    n: usize,
+) -> Vec<String> {
+    if n == 0 || alternatives.is_empty() {
+        return Vec::new();
+    }
+    let Some(page_host) = page_url.host_str().map(site_host) else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<(usize, usize, String)> = Vec::new();
+    for (pos, l) in links.iter().enumerate() {
+        if l.nofollow {
+            continue;
+        }
+        let Ok(mut u) = Url::parse(&l.url) else {
+            continue;
+        };
+        if u.scheme() != "http" && u.scheme() != "https" {
+            continue;
+        }
+        u.set_fragment(None);
+        let Some(link_host) = u.host_str().map(site_host) else {
+            continue;
+        };
+        if link_host != page_host {
+            continue;
+        }
+        if u == *page_url || (u.path() == page_url.path() && u.query() == page_url.query()) {
+            continue;
+        }
+        let last_seg = u.path().rsplit('/').next().unwrap_or("");
+        if let Some((_, ext)) = last_seg.rsplit_once('.') {
+            if matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "jpg"
+                    | "jpeg"
+                    | "png"
+                    | "gif"
+                    | "webp"
+                    | "svg"
+                    | "pdf"
+                    | "zip"
+                    | "docx"
+                    | "xlsx"
+                    | "mp4"
+                    | "mp3"
+                    | "css"
+                    | "js"
+            ) {
+                continue;
+            }
+        }
+        let path = u.path();
+        let Some(alt_idx) = alternatives
+            .iter()
+            .position(|re| re.is_match(&l.anchor) || re.is_match(path))
+        else {
+            continue;
+        };
+        candidates.push((alt_idx, pos, u.to_string()));
+    }
+    candidates.sort_by_key(|(alt_idx, pos, _)| (*alt_idx, *pos));
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (_, _, u) in candidates {
+        if seen.insert(u.clone()) {
+            out.push(u);
+            if out.len() >= n {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Start a crawl. `list_mode` audits exactly the given URLs without following links.
@@ -327,6 +473,7 @@ pub fn start(seeds: Vec<String>, list_mode: bool, cfg: Config) -> Result<Handle,
         exclude: opt_regex(&cfg.exclude, "Exclude")?,
         custom_search: opt_regex(&cfg.custom_search, "Custom search")?,
         custom_extract: opt_regex(&cfg.custom_extract, "Custom extraction")?,
+        page_match: compile_page_match(&cfg.page_match)?,
         html_store: match cfg.save_html.trim() {
             "" => None,
             dir => Some(
@@ -802,6 +949,7 @@ fn worker(sh: Arc<Shared>) {
                         job.source,
                         is_internal(&sh, &job.url),
                     );
+                    page.from_seed = job.from_seed.clone();
                     page.error = Some("Internal error while processing this URL".into());
                     page.status_text = "Internal error while processing this URL".into();
                     (page, Vec::new())
@@ -1544,6 +1692,7 @@ fn resource_page(
 fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
     let internal = is_internal(sh, &job.url);
     let mut page = base_page(sh, &job.url, job.depth, job.source, internal);
+    page.from_seed = job.from_seed.clone();
     let mut found = Vec::new();
     let Ok(url) = Url::parse(&job.url) else {
         page.error = Some("Invalid URL".into());
@@ -1647,6 +1796,7 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
                 },
             );
             next.hops = job.hops + 1;
+            next.from_seed = job.from_seed.clone();
             found.push(next);
         }
     }
@@ -1699,6 +1849,7 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
                     },
                 );
                 next.hops = job.hops + 1;
+                next.from_seed = job.from_seed.clone();
                 found.push(next);
             }
         }
@@ -1713,6 +1864,18 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
             _ => Vec::new(),
         };
         let d = page.html.as_ref().unwrap();
+        if sh.list_mode && sh.cfg.per_site_pages > 0 && job.from_seed.is_none() {
+            let seed = if job.origin.is_empty() {
+                job.url.clone()
+            } else {
+                job.origin.clone()
+            };
+            for u in pick_key_pages(&d.links, &url, &sh.page_match, sh.cfg.per_site_pages) {
+                let mut next = Job::new(u, 1, Source::Link, String::new());
+                next.from_seed = Some(seed.clone());
+                found.push(next);
+            }
+        }
         let follow_links = !sh.list_mode
             && next_depth <= sh.cfg.max_depth
             && (!page_nofollow || sh.cfg.follow_nofollow);
@@ -1821,6 +1984,7 @@ mod tests {
             exclude: None,
             custom_search: None,
             custom_extract: None,
+            page_match: Vec::new(),
             html_store: None,
             ai_sample: Default::default(),
             rules: None,
@@ -1830,6 +1994,37 @@ mod tests {
             checkpoint_lock: Mutex::new(()),
             tx,
         }
+    }
+
+    #[test]
+    fn key_pages_follow_pattern_order() {
+        use crate::model::Link;
+        let base = Url::parse("https://example.test/").unwrap();
+        let link = |anchor: &str, url: &str| Link {
+            url: url.to_string(),
+            anchor: anchor.to_string(),
+            ..Default::default()
+        };
+        let links = vec![
+            link("Contact", "https://example.test/contact"),
+            link("Our prices", "https://example.test/prices"),
+            link("Blog", "https://example.test/blog"),
+            link("Book now", "https://example.test/book"),
+            link("Prices", "https://example.test/prices"),
+            link("Other prices", "https://other.test/prices"),
+            link("Price photo", "https://example.test/photo.jpg"),
+            link("Prices top", "https://example.test/prices#top"),
+        ];
+        let alts = compile_page_match("price|book|contact").unwrap();
+        let got = pick_key_pages(&links, &base, &alts, 3);
+        assert_eq!(
+            got,
+            vec![
+                "https://example.test/prices",
+                "https://example.test/book",
+                "https://example.test/contact",
+            ]
+        );
     }
 
     #[test]

@@ -33,6 +33,7 @@ The fields match the `Page` struct in `src/model.rs`:
 - `html`: parsed HTML data (`titles`, `meta_descriptions`, `h1`, `links`, `images`, `scripts`, `text`, and more), or `null` for non-HTML URLs.
 - `custom_search_hits`: number of `--search` matches on the page.
 - `custom_extract`: list of `--extract` matches on the page.
+- `from_seed`: listed seed URL this page was picked from when `--per-site-pages` is used, or `null`.
 - `rendered`: post-JavaScript render metrics and links when `--render` is enabled (omitted when absent).
 - `cwv`: Chrome UX Report field data when `--crux-key` is used (omitted when absent).
 
