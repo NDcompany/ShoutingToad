@@ -1271,3 +1271,90 @@ fn business_columns_in_internal_csv() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn schema_csv_and_types() {
+    let srv = Server::start(|b, _, _| {
+        let mut s = Site::new();
+        let biz_body = format!(
+            r#"<!DOCTYPE html><html lang="en"><head><title>Utrecht Shop {b}</title><script type="application/ld+json">{{"@context":"https://schema.org","@type":"LocalBusiness","name":"Utrecht Bike Shop","telephone":"+31 30 555 0100","address":{{"@type":"PostalAddress","streetAddress":"Domplein 1","addressLocality":"Utrecht","addressRegion":"UT","postalCode":"3511","addressCountry":"NL"}}}}</script></head><body><p>Hello</p></body></html>"#
+        );
+        let plain_body = format!(
+            r#"<!DOCTYPE html><html lang="en"><head><title>Plain {b}</title></head><body><p>No schema here</p></body></html>"#
+        );
+        s.insert("/biz".into(), html(biz_body));
+        s.insert("/plain".into(), html(plain_body));
+        s
+    });
+
+    let dir = out_dir("schema_csv");
+    std::fs::create_dir_all(&dir).unwrap();
+    let urls_file = dir.join("urls.txt");
+    let biz_url = srv.url("/biz");
+    let plain_url = srv.url("/plain");
+    std::fs::write(&urls_file, format!("{biz_url}\n{plain_url}\n")).unwrap();
+
+    let out = dir.join("out");
+    let (code, stdout, stderr) = run(&[
+        "list",
+        urls_file.to_str().unwrap(),
+        "--format",
+        "both",
+        "--out",
+        out.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+
+    let schema_csv = std::fs::read_to_string(out.join("schema.csv")).unwrap();
+    let schema_lines: Vec<&str> = schema_csv.lines().collect();
+    assert_eq!(
+        schema_lines.len(),
+        2,
+        "expected header + 1 entity row:\n{schema_csv}"
+    );
+    assert_eq!(
+        schema_lines[0],
+        "url,block,type,name,telephone,street,locality,region,postal_code,country,opening_hours,price_range,same_as"
+    );
+    assert!(
+        schema_lines[1].starts_with(&format!("{biz_url},0,LocalBusiness,Utrecht Bike Shop,+31 30 555 0100,Domplein 1,Utrecht,UT,3511,NL")),
+        "unexpected schema.csv row:\n{}",
+        schema_lines[1]
+    );
+    assert!(!schema_csv.contains(&plain_url), "{schema_csv}");
+
+    let internal = std::fs::read_to_string(out.join("internal.csv")).unwrap();
+    let mut lines = internal.lines();
+    let header: Vec<&str> = lines.next().unwrap().split(',').collect();
+    let schema_col = header
+        .iter()
+        .position(|&h| h == "Schema Types")
+        .expect("Schema Types column missing");
+    let biz_row: Vec<&str> = lines
+        .clone()
+        .find(|l| l.starts_with(&format!("{biz_url},")))
+        .unwrap()
+        .split(',')
+        .collect();
+    assert!(
+        biz_row[schema_col].contains("LocalBusiness"),
+        "expected LocalBusiness in Schema Types, got {:?}",
+        biz_row[schema_col]
+    );
+
+    let ndjson = std::fs::read_to_string(out.join("pages.ndjson")).unwrap();
+    let biz_json: serde_json::Value = ndjson
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|v| v["url"] == biz_url)
+        .expect("biz page missing from pages.ndjson");
+    let arr = biz_json["schema"]
+        .as_array()
+        .expect("schema array missing on biz page");
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["name"], "Utrecht Bike Shop");
+    assert_eq!(arr[0]["locality"], "Utrecht");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

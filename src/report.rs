@@ -174,6 +174,7 @@ pub fn internal_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -> io::
             "Prices Found",
             "Price Samples",
             "Opening Hours",
+            "Schema Types",
         ])
         .copied()
         .collect::<Vec<_>>(),
@@ -210,6 +211,9 @@ pub fn internal_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -> io::
             String::new()
         };
         let price_samples = b.price_samples.join("; ");
+        let schema_types = h
+            .map(|h| crate::schema::types(&h.json_ld).join("; "))
+            .unwrap_or_default();
         out.row(&[
             &p.url,
             &p.kind(),
@@ -274,6 +278,7 @@ pub fn internal_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -> io::
             &prices_found,
             &price_samples,
             &b.opening_hours,
+            &schema_types,
         ])?;
     }
     out.finish()
@@ -736,6 +741,47 @@ pub fn tech_csv_to<W: io::Write>(w: W, crawl: &Crawl) -> io::Result<W> {
                 &t.category,
                 &t.version,
                 &t.evidence,
+            ])?;
+        }
+    }
+    out.finish()
+}
+
+pub fn schema_csv_to<W: io::Write>(w: W, crawl: &Crawl) -> io::Result<W> {
+    let mut out = Csv::new(
+        w,
+        &[
+            "url",
+            "block",
+            "type",
+            "name",
+            "telephone",
+            "street",
+            "locality",
+            "region",
+            "postal_code",
+            "country",
+            "opening_hours",
+            "price_range",
+            "same_as",
+        ],
+    )?;
+    for p in &crawl.pages {
+        for e in &p.schema {
+            out.row(&[
+                &p.url,
+                &e.block,
+                &e.types,
+                &e.name,
+                &e.telephone,
+                &e.street,
+                &e.locality,
+                &e.region,
+                &e.postal_code,
+                &e.country,
+                &e.opening_hours,
+                &e.price_range,
+                &e.same_as,
             ])?;
         }
     }

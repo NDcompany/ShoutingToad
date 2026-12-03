@@ -231,6 +231,37 @@ impl BusinessInfo {
     }
 }
 
+/// Flattened JSON-LD schema.org entity.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SchemaEntity {
+    pub block: usize,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub types: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub telephone: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub street: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub locality: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub region: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub postal_code: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub country: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub opening_hours: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub price_range: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub same_as: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub id: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Page {
     pub id: usize,
@@ -271,6 +302,9 @@ pub struct Page {
     /// Extracted business signals (booking, reviews, maps, prices, opening hours).
     #[serde(default, skip_serializing_if = "BusinessInfo::is_empty")]
     pub business: BusinessInfo,
+    /// Flattened JSON-LD schema.org entities on HTML pages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schema: Vec<SchemaEntity>,
     /// After JavaScript rendering (only when rendering was on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rendered: Option<Box<crate::render::Rendered>>,

@@ -1844,6 +1844,9 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
     }
     let probes = sh.rules.as_ref().map_or(&[][..], |a| &a.probes[..]);
     let data = parse_html_probed(&text, &url, probes);
+    if !data.json_ld.is_empty() {
+        page.schema = crate::schema::entities(&data.json_ld);
+    }
     if let Some(fp) = &sh.fingerprints {
         page.tech = fp.detect(&page.url, &resp.headers, &text);
         page.business = crate::fingerprints::business(&text, &page.tech);
