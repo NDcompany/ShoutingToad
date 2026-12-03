@@ -1878,3 +1878,148 @@ fn from_store_replays_a_download() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn wayback_history_prints_yearly_rows() {
+    let url = "https://example.com/page";
+    let cdx_body = format!(
+        r#"[
+            ["urlkey","timestamp","original","mimetype","statuscode","digest","length"],
+            ["com,example)/page","20190115000000","{url}","text/html","200","D1","100"],
+            ["com,example)/page","20190625000000","{url}","text/html","301","D2","110"],
+            ["com,example)/page","20191101000000","{url}","text/html","200","D2","100"],
+            ["com,example)/page","20200201000000","{url}","text/html","200","D3","120"],
+            ["com,example)/page","20200801000000","{url}","text/html","-","D3","0"]
+        ]"#
+    );
+    let srv = Server::start(move |_, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/cdx/search/cdx".into(),
+            Route::new(200, "application/json", cdx_body),
+        );
+        s
+    });
+
+    let (code, stdout, stderr) = run_env(
+        &["wayback", "history", url, "--cdx-rate", "40"],
+        &[("SHOUTINGTOAD_ARCHIVE_BASE", &srv.base)],
+    );
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(stderr.contains("CDX page 1, 5 rows"), "{stderr}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "{stdout}");
+    assert_eq!(
+        lines[0],
+        "url,year,captures,first,last,statuses,changes,nearest_timestamp,nearest_status,nearest_digest,archive_url"
+    );
+    assert_eq!(
+        lines[1],
+        format!(
+            "{url},2019,3,20190115000000,20191101000000,200:2 301:1,1,20190625000000,301,D2,{}/web/20190625000000id_/{url}",
+            srv.base
+        )
+    );
+    assert_eq!(
+        lines[2],
+        format!(
+            "{url},2020,2,20200201000000,20200801000000,200:1 revisit:1,1,20200801000000,,D3,{}/web/20200801000000id_/{url}",
+            srv.base
+        )
+    );
+
+    let (code, stdout, _) = run(&["wayback", "history", "--help"]);
+    assert_eq!(code, 0);
+    assert!(stdout.contains("archive index"), "{stdout}");
+    assert!(stdout.contains("one request at"), "{stdout}");
+    assert!(stdout.contains("sites you may ask about"), "{stdout}");
+
+    let (code, stdout, _) = run(&["wayback", "--help"]);
+    assert_eq!(code, 0);
+    assert!(stdout.contains("wayback history"), "{stdout}");
+
+    let (code, stdout, _) = run(&["--help"]);
+    assert_eq!(code, 0);
+    assert!(stdout.contains("wayback history"), "{stdout}");
+}
+
+#[test]
+fn wayback_history_json() {
+    let url = "https://example.com/item";
+    let cdx_body = format!(
+        r#"[
+            ["urlkey","timestamp","original","mimetype","statuscode","digest","length"],
+            ["com,example)/item","20210301000000","{url}","text/html","200","D1","100"],
+            ["com,example)/item","20210702000000","{url}","text/html","-","D1","0"]
+        ]"#
+    );
+    let srv = Server::start(move |_, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/cdx/search/cdx".into(),
+            Route::new(200, "application/json", cdx_body),
+        );
+        s
+    });
+
+    let (code, stdout, stderr) = run_env(
+        &["wayback", "history", url, "--json", "--quiet"],
+        &[("SHOUTINGTOAD_ARCHIVE_BASE", &srv.base)],
+    );
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(stderr.is_empty(), "quiet mode wrote stderr: {stderr}");
+    let jlines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(jlines.len(), 1, "{stdout}");
+    let v: serde_json::Value = serde_json::from_str(jlines[0]).unwrap();
+    assert_eq!(v["url"], url);
+    assert_eq!(v["year"], 2021);
+    assert_eq!(v["captures"], 2);
+    assert_eq!(v["first"], "20210301000000");
+    assert_eq!(v["last"], "20210702000000");
+    assert_eq!(v["statuses"], "200:1 revisit:1");
+    assert_eq!(v["changes"], 0);
+    assert_eq!(v["nearest_timestamp"], "20210702000000");
+    assert!(v["nearest_status"].is_null(), "{v}");
+    assert_eq!(v["nearest_digest"], "D1");
+    assert_eq!(
+        v["archive_url"],
+        format!("{}/web/20210702000000id_/{url}", srv.base)
+    );
+}
+
+#[test]
+fn wayback_history_rate_limited_exits_4() {
+    let srv = Server::start(|_, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/cdx/search/cdx".into(),
+            sequence(vec![
+                Route::new(429, "text/plain", "rate limited"),
+                Route::new(429, "text/plain", "rate limited"),
+                Route::new(429, "text/plain", "rate limited"),
+            ]),
+        );
+        s
+    });
+
+    let (code, stdout, stderr) = run_env(
+        &[
+            "wayback",
+            "history",
+            "https://example.com/",
+            "--cdx-rate",
+            "40",
+            "--quiet",
+        ],
+        &[
+            ("SHOUTINGTOAD_ARCHIVE_BASE", &srv.base),
+            ("SHOUTINGTOAD_ARCHIVE_PAUSE_MS", "20"),
+        ],
+    );
+    assert_eq!(code, 4, "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("Stopped by archive.org rate limits. Run the same command again later."),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("--resume-key"), "{stderr}");
+}

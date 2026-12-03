@@ -1,12 +1,16 @@
 //! Command-line parser and runner for `shouting-toad wayback download`.
 
-use crate::archive::cdx::MatchType;
+use crate::archive::cdx::{CdxClient, CdxQuery, MatchType, StatusFilter};
 use crate::archive::download::{run, DownloadError, DownloadOptions};
+use crate::archive::history::{summarise, HistoryRow};
 use crate::archive::pace::ArchivePacers;
 use crate::archive::paths::host_dir;
 use crate::archive::{archive_client, base_url, ArchiveError};
 use crate::crawler::DEFAULT_UA;
+use crate::report::csv_row;
 use regex::Regex;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::AtomicBool;
@@ -254,4 +258,248 @@ fn compile_regex(raw: &str, flag: &str) -> Result<Regex, String> {
         raw
     };
     Regex::new(trimmed).map_err(|e| format!("{flag} is not a valid regex: {e}"))
+}
+
+const DEFAULT_HISTORY_LIMIT: usize = 200_000;
+
+const HISTORY_HELP: &str = "\
+USAGE:
+    shouting-toad wayback history <URL> [OPTIONS]
+
+OPTIONS:
+    --match <MODE>          exact (default), prefix, host or domain
+    --from <TS>             Start year or timestamp (1 to 14 digits, inclusive)
+    --to <TS>               End year or timestamp (1 to 14 digits, inclusive)
+    --limit <N>             Stop after N CDX rows (default: 200000)
+    --json                  Write JSON lines instead of CSV
+    --out <FILE>            Output file (default: stdout)
+    --cdx-rate <N>          CDX requests per minute (default: 20, ceiling: 40)
+    --quiet, -q             Do not print progress lines to stderr
+
+OUTPUT:
+    CSV columns (default): url,year,captures,first,last,statuses,changes,nearest_timestamp,nearest_status,nearest_digest,archive_url
+    --json: one JSON object per line with the same field names (nearest_status is null when none)
+
+PACING:
+    Reads only the archive index (no captures are downloaded), one request at
+    a time, at 20 CDX requests per minute by default (ceiling 40). Pauses on
+    HTTP 429 and stops with exit code 4 after 3 consecutive 429s.
+    A whole-site history is only for sites you may ask about.
+
+EXIT CODES:
+    0 ok, 1 error, 4 stopped by archive.org rate limits, 130 stopped";
+
+/// Help text for `shouting-toad wayback history --help`.
+pub fn history_help() -> &'static str {
+    HISTORY_HELP
+}
+
+/// Run `shouting-toad wayback history` with the arguments after `history`.
+pub fn history_cli(args: &[String]) -> i32 {
+    let parsed = match parse_history_args(args) {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return 1;
+        }
+    };
+
+    let mut query = CdxQuery::new(parsed.url);
+    query.match_type = parsed.match_type;
+    query.from = parsed.from;
+    query.to = parsed.to;
+    query.statuses = StatusFilter::All;
+    query.page_size = 5000;
+    query.max_rows = Some(parsed.limit);
+
+    let pacers = match parsed.cdx_rate {
+        Some(rate) => ArchivePacers::with_rates(rate, 60),
+        None => ArchivePacers::default(),
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let client = CdxClient::new(archive_client(DEFAULT_UA, 30), pacers.cdx, stop);
+
+    let mut collected = Vec::new();
+    let mut page_num = 0usize;
+    let mut total_rows = 0usize;
+    let outcome = match client.query(&query, &mut |page| {
+        page_num += 1;
+        total_rows += page.len();
+        if !parsed.quiet {
+            eprintln!("CDX page {page_num}, {total_rows} rows");
+        }
+        collected.extend_from_slice(page);
+        true
+    }) {
+        Ok(outcome) => outcome,
+        Err(ArchiveError::RateLimited) => {
+            eprintln!("Stopped by archive.org rate limits. Run the same command again later.");
+            return 4;
+        }
+        Err(ArchiveError::Stopped) => {
+            eprintln!("error: stopped");
+            return 130;
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            return e.exit_code();
+        }
+    };
+
+    if !outcome.complete {
+        eprintln!(
+            "Note: stopped at --limit {} CDX rows; results may be incomplete.",
+            parsed.limit
+        );
+    }
+
+    let rows = summarise(&collected);
+    drop(collected);
+
+    if let Err(msg) = write_history_output(parsed.out_file.as_deref(), &rows, parsed.json_lines) {
+        eprintln!("error: {msg}");
+        return 1;
+    }
+    0
+}
+
+struct ParsedHistoryArgs {
+    url: String,
+    match_type: MatchType,
+    from: Option<String>,
+    to: Option<String>,
+    limit: usize,
+    json_lines: bool,
+    out_file: Option<PathBuf>,
+    cdx_rate: Option<u32>,
+    quiet: bool,
+}
+
+fn parse_history_args(args: &[String]) -> Result<ParsedHistoryArgs, String> {
+    let mut target: Option<String> = None;
+    let mut match_type = MatchType::Exact;
+    let mut from: Option<String> = None;
+    let mut to: Option<String> = None;
+    let mut limit = DEFAULT_HISTORY_LIMIT;
+    let mut json_lines = false;
+    let mut out_file: Option<PathBuf> = None;
+    let mut cdx_rate: Option<u32> = None;
+    let mut quiet = false;
+
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = |name: &str| {
+            it.next()
+                .cloned()
+                .ok_or_else(|| format!("{name} needs a value"))
+        };
+        let num = |s: String, name: &str| {
+            s.parse::<usize>()
+                .map_err(|_| format!("{name} must be a number"))
+        };
+        match a.as_str() {
+            "--match" => match_type = MatchType::from_str(&val("--match")?)?,
+            "--from" => from = Some(validate_ts(&val("--from")?, "--from")?),
+            "--to" => to = Some(validate_ts(&val("--to")?, "--to")?),
+            "--limit" => limit = num(val("--limit")?, "--limit")?,
+            "--json" => json_lines = true,
+            "--out" => out_file = Some(PathBuf::from(val("--out")?)),
+            "--cdx-rate" => {
+                let n = num(val("--cdx-rate")?, "--cdx-rate")?;
+                if n == 0 {
+                    return Err("--cdx-rate must be at least 1".into());
+                }
+                cdx_rate = Some(n.min(u32::MAX as usize) as u32);
+            }
+            "--quiet" | "-q" => quiet = true,
+            s if s.starts_with('-') => return Err(format!("unknown option '{s}'")),
+            s => {
+                if target.is_some() {
+                    return Err(format!("unexpected argument '{s}'"));
+                }
+                target = Some(s.to_string());
+            }
+        }
+    }
+
+    let url = target.ok_or("wayback history needs a URL")?;
+    Ok(ParsedHistoryArgs {
+        url,
+        match_type,
+        from,
+        to,
+        limit,
+        json_lines,
+        out_file,
+        cdx_rate,
+        quiet,
+    })
+}
+
+fn write_history_output(
+    out_file: Option<&std::path::Path>,
+    rows: &[HistoryRow],
+    json_lines: bool,
+) -> Result<(), String> {
+    let mut w: Box<dyn Write> = match out_file {
+        Some(p) => {
+            let f =
+                File::create(p).map_err(|e| format!("could not create {}: {e}", p.display()))?;
+            Box::new(BufWriter::new(f))
+        }
+        None => Box::new(BufWriter::new(std::io::stdout())),
+    };
+
+    if !json_lines {
+        w.write_all(
+            b"url,year,captures,first,last,statuses,changes,nearest_timestamp,nearest_status,nearest_digest,archive_url\n",
+        )
+        .map_err(|e| format!("write error: {e}"))?;
+    }
+    for row in rows {
+        write_history_row(&mut *w, row, json_lines).map_err(|e| format!("write error: {e}"))?;
+    }
+    w.flush().map_err(|e| format!("write error: {e}"))
+}
+
+fn write_history_row(w: &mut dyn Write, row: &HistoryRow, json_lines: bool) -> std::io::Result<()> {
+    if json_lines {
+        let obj = serde_json::json!({
+            "url": row.original,
+            "year": row.year,
+            "captures": row.captures,
+            "first": row.first,
+            "last": row.last,
+            "statuses": row.statuses,
+            "changes": row.changes,
+            "nearest_timestamp": row.nearest_timestamp,
+            "nearest_status": row.nearest_status,
+            "nearest_digest": row.nearest_digest,
+            "archive_url": row.archive_url,
+        });
+        serde_json::to_writer(&mut *w, &obj).map_err(std::io::Error::other)?;
+        w.write_all(b"\n")
+    } else {
+        let year = row.year.to_string();
+        let captures = row.captures.to_string();
+        let changes = row.changes.to_string();
+        let nearest_status = row
+            .nearest_status
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let line = csv_row(&[
+            &row.original,
+            &year,
+            &captures,
+            &row.first,
+            &row.last,
+            &row.statuses,
+            &changes,
+            &row.nearest_timestamp,
+            &nearest_status,
+            &row.nearest_digest,
+            &row.archive_url,
+        ]);
+        w.write_all(line.as_bytes())
+    }
 }

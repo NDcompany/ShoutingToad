@@ -6,6 +6,7 @@
 pub mod cdx;
 pub mod cli;
 pub mod download;
+pub mod history;
 pub mod pace;
 pub mod paths;
 pub mod wayback;
