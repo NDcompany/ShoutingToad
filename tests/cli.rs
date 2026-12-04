@@ -2680,3 +2680,141 @@ fn follow_hreflang_does_not_chain() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sample_from_csv() {
+    let dir = out_dir("sample_csv");
+    std::fs::create_dir_all(&dir).unwrap();
+    let csv = dir.join("pages.csv");
+    std::fs::write(
+        &csv,
+        "Address,Status Code,Title 1\n\
+         https://example.com/1,404,Missing 1\n\
+         https://example.com/2,200,Live\n\
+         https://example.com/3,404,Missing 2\n\
+         https://example.com/4,404,Missing 3\n\
+         https://example.com/5,404,Missing 4\n",
+    )
+    .unwrap();
+
+    let args = [
+        "sample",
+        csv.to_str().unwrap(),
+        "--where",
+        "Status Code=404",
+        "-n",
+        "2",
+        "--seed",
+        "3",
+    ];
+    let (c1, out1, err1) = run(&args);
+    let (c2, out2, err2) = run(&args);
+    assert_eq!(c1, 0, "{out1}\n{err1}");
+    assert_eq!(c2, 0, "{out2}\n{err2}");
+    assert_eq!(out1, out2);
+    let lines: Vec<&str> = out1.lines().collect();
+    assert_eq!(lines.len(), 3, "header + 2 data rows:\n{out1}");
+    assert!(
+        err1.contains("Matched 4 rows, sampled 2 (seed 3)"),
+        "{err1}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sample_from_crawl_file() {
+    let srv = Server::start(|b, _, _| {
+        let mut s = Site::new();
+        s.insert("/".into(), Doc::good(b, "/", "Toad Shop home").route());
+        s.insert(
+            "/about".into(),
+            Doc::good(b, "/about", "About our pond shop").route(),
+        );
+        s
+    });
+    let dir = out_dir("sample_crawl");
+    std::fs::create_dir_all(&dir).unwrap();
+    let urls = dir.join("urls.txt");
+    let u_home = srv.url("/");
+    let u_about = srv.url("/about");
+    std::fs::write(&urls, format!("{u_home}\n{u_about}\n")).unwrap();
+
+    let out = dir.join("out");
+    let (code, stdout, stderr) = run(&[
+        "list",
+        urls.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+
+    let crawl_file = out.join("crawl.shoutingtoad");
+    let (code, stdout, stderr) = run(&[
+        "sample",
+        crawl_file.to_str().unwrap(),
+        "--where",
+        "Status Code=200",
+        "-n",
+        "1",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "header + 1 data row:\n{stdout}");
+    let row = lines[1];
+    assert!(
+        row.starts_with(&format!("{u_home},")) || row.starts_with(&format!("{u_about},")),
+        "expected sampled Address to be one of the listed URLs:\n{stdout}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sample_recheck_adds_columns() {
+    let srv = Server::start(|b, _, _| clean_site(b));
+    let dir = out_dir("sample_recheck");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let live_url = srv.url("/about");
+    let unchanged_csv = dir.join("unchanged.csv");
+    std::fs::write(
+        &unchanged_csv,
+        format!("Address,Status Code,Title 1\n{live_url},200,About our pond shop - Toad Shop Fixture Guide\n"),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(&["sample", unchanged_csv.to_str().unwrap(), "--recheck"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{stdout}");
+    assert!(
+        lines[0].ends_with(
+            ",new_status,new_final_url,new_title,new_h1,new_canonical,new_word_count,new_error_class,changed"
+        ),
+        "header: {}",
+        lines[0]
+    );
+    let cells: Vec<&str> = lines[1].split(',').collect();
+    assert_eq!(cells[3], "200", "new_status: {stdout}");
+    assert_eq!(cells[4], live_url, "new_final_url: {stdout}");
+    assert_eq!(cells[10], "false", "changed: {stdout}");
+    assert!(stderr.contains("Rechecked 1: 0 changed"), "{stderr}");
+
+    let changed_csv = dir.join("changed.csv");
+    std::fs::write(
+        &changed_csv,
+        format!("Address,Status Code,Title 1\n{live_url},404,About our pond shop\n"),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(&["sample", changed_csv.to_str().unwrap(), "--recheck"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{stdout}");
+    let cells: Vec<&str> = lines[1].split(',').collect();
+    assert_eq!(cells[3], "200", "new_status: {stdout}");
+    assert_eq!(cells[10], "true", "changed: {stdout}");
+    assert!(stderr.contains("Rechecked 1: 1 changed"), "{stderr}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

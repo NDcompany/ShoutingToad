@@ -34,6 +34,9 @@ const USAGE_REEXTRACT: &str =
     "    shouting-toad reextract <DIR> --extract <REGEX> [--search <REGEX>] [--extract-max <N>] --out <FILE.csv>
                                           Re-run --extract and --search over the pages a
                                           crawl kept with --save-html, offline";
+const USAGE_SAMPLE: &str =
+    "    shouting-toad sample <INPUT> [--where <EXPR>]... [-n 20] [--seed 1] [--recheck] [--out FILE] [--url-column NAME]
+                                          Sample rows from a crawl or CSV and optionally recheck them live";
 const USAGE_CHECKS: &str = "    shouting-toad checks                  Print every check as CSV";
 const USAGE_RULES: &str =
     "    shouting-toad rules validate <PATH>…  Check rule pack files (or folders of them)
@@ -136,9 +139,23 @@ const OUT_MIGRATE: &str =
     "    migrate: redirect_map.csv (old,new,confidence,reason), redirects.htaccess,
         redirects.nginx.conf, _redirects (Netlify), cloudflare_bulk_redirects.csv";
 const OUT_VALIDATE: &str = "    validate-redirects: redirect_validation.csv";
+const OPT_SAMPLE: &str =
+    "    --where <EXPR>          Filter rows (repeatable): COL=VALUE, COL!=VALUE,
+                            COL~REGEX (case-insensitive), COL>NUM, COL<NUM
+    -n <N>                  Maximum rows to sample (default: 20)
+    --seed <S>              Seed for deterministic SplitMix64 sampling (default: 1)
+    --recheck               Re-fetch each sampled URL live and add new_* and changed columns
+    --out <FILE>            Output CSV file (default: stdout)
+    --url-column <NAME>     Column holding the URL (default: Address, url or URL)
+    --user-agent <UA>       Custom user agent for --recheck
+    --timeout <SECS>        Request timeout in seconds for --recheck (default: 20)
+    --delay <MS>            Minimum delay between requests to the same host, in milliseconds";
 const OUT_REEXTRACT: &str =
     "    reextract: one row per page (url,final_url,status,fetched_at,search_hits,
         extract_count,extract)";
+const OUT_SAMPLE: &str =
+    "    sample: the sampled rows (plus new_status, new_final_url, new_title, new_h1,
+        new_canonical, new_word_count, new_error_class, changed with --recheck)";
 
 const EXIT_CODES: &str = "EXIT CODES:
     0 success, 1 error, 2 --fail-on / --fail-on-new threshold reached, or
@@ -155,7 +172,9 @@ const EXAMPLES: &str = "EXAMPLES:
         shouting-toad list urls.txt --save-html pages/
         shouting-toad reextract pages/ --extract \"(G-[A-Z0-9]{6,12})\" --out ga4.csv
     Polite list run over many sites, with the report files you need:
-        shouting-toad list urls.txt --threads 16 --delay 1000 --no-external --no-resources";
+        shouting-toad list urls.txt --threads 16 --delay 1000 --no-external --no-resources
+    Sample 20 broken URLs from a crawl and recheck them live:
+        shouting-toad sample crawl.shoutingtoad --where \"Status Code=404\" -n 20 --recheck --out sample.csv";
 
 fn crawl_options() -> String {
     format!("{OPT_OUT}\n{OPT_CRAWL_BODY}\n{OPT_SEARCH_EXTRACT}\n{OPT_CRAWL_TAIL}")
@@ -182,6 +201,9 @@ fn help_text(cmd: Option<&str>) -> String {
         Some("reextract") => format!(
             "USAGE:\n{USAGE_REEXTRACT}\n\nOPTIONS:\n{OPT_OUT}\n{OPT_SEARCH_EXTRACT}\n\nOUTPUT FILES:\n{OUT_REEXTRACT}\n\n{EXIT_CODES}"
         ),
+        Some("sample") => format!(
+            "USAGE:\n{USAGE_SAMPLE}\n\nOPTIONS:\n{OPT_SAMPLE}\n\nOUTPUT FILES:\n{OUT_SAMPLE}\n\n{EXIT_CODES}"
+        ),
         Some("checks") => format!("USAGE:\n{USAGE_CHECKS}\n\n{EXIT_CODES}"),
         Some("rules") => format!("USAGE:\n{USAGE_RULES}\n\n{EXIT_CODES}"),
         Some("wayback") => format!(
@@ -191,7 +213,7 @@ fn help_text(cmd: Option<&str>) -> String {
             "USAGE:\n{USAGE_WAYBACK}\n\nOPTIONS:\n    --match <MODE>          exact (default), prefix, host or domain\n    --from <TS>             Start timestamp (1 to 14 digits, inclusive)\n    --to <TS>               End timestamp (1 to 14 digits, inclusive)\n    --all                   Include all HTTP statuses, not only 200\n    --changes-only          Drop consecutive captures with the same digest\n    --newest                Keep only the newest capture per URL\n    --at <TS>               Keep the newest capture at or before TS per URL\n    --limit <N>             Stop after N captures\n    --page-size <N>         Rows per CDX request (default: 5000)\n    --json                  Write JSON lines instead of CSV\n    --out <FILE>            Output file (default: stdout)\n    --cdx-rate <N>          CDX requests per minute (default: 20, ceiling: 40)\n    --resume-key <KEY>      Resume from a previous CDX resume key\n    --quiet, -q             Do not print progress lines to stderr\n\nOUTPUT:\n    CSV columns (default): timestamp,original,mimetype,status,digest,length,archive_url\n    --json: one JSON object per line with the same field names\n\nPACING:\n    Sends one request at a time (one reader at a time), at 20 requests per\n    minute by default. Pauses on HTTP 429 and stops with exit code 4 after 3\n    consecutive 429 responses.\n    Requesting a full site or domain list is only for sites you may ask about.\n\n{EXIT_CODES}"
         ),
         _ => format!(
-            "{HEADER}\n\nUSAGE:\n{USAGE_DESKTOP}\n{USAGE_CRAWL}\n{USAGE_LIST}\n{USAGE_COMPARE}\n{USAGE_MIGRATE}\n{USAGE_VALIDATE}\n{USAGE_REEXTRACT}\n{USAGE_CHECKS}\n{USAGE_RULES}\n{USAGE_WAYBACK}\n{USAGE_META}\n\nOPTIONS:\n{opts}\n{OPT_LIST}\n\n{OPT_COMPARE_NOTE}\n\nOUTPUT FILES:\n{OUT_CRAWL}\n{OUT_COMPARE}\n{OUT_MIGRATE}\n{OUT_VALIDATE}\n{OUT_REEXTRACT}\n\n{EXIT_CODES}\n\n{EXAMPLES}"
+            "{HEADER}\n\nUSAGE:\n{USAGE_DESKTOP}\n{USAGE_CRAWL}\n{USAGE_LIST}\n{USAGE_COMPARE}\n{USAGE_MIGRATE}\n{USAGE_VALIDATE}\n{USAGE_REEXTRACT}\n{USAGE_SAMPLE}\n{USAGE_CHECKS}\n{USAGE_RULES}\n{USAGE_WAYBACK}\n{USAGE_META}\n\nOPTIONS:\n{opts}\n{OPT_LIST}\n\n{OPT_COMPARE_NOTE}\n\nOUTPUT FILES:\n{OUT_CRAWL}\n{OUT_COMPARE}\n{OUT_MIGRATE}\n{OUT_VALIDATE}\n{OUT_REEXTRACT}\n{OUT_SAMPLE}\n\n{EXIT_CODES}\n\n{EXAMPLES}"
         ),
     }
 }
@@ -209,7 +231,7 @@ pub fn run(args: Vec<String>) -> i32 {
         }
         Some(
             cmd @ ("crawl" | "list" | "compare" | "migrate" | "validate-redirects" | "reextract"
-            | "checks" | "rules"),
+            | "sample" | "checks" | "rules"),
         ) if rest[1..].iter().any(|a| a == "--help" || a == "-h") => {
             println!("{}", help_text(Some(cmd)));
             0
@@ -253,13 +275,15 @@ pub fn run(args: Vec<String>) -> i32 {
             wayback_cmd(&rest[1..])
         }
         Some(
-            cmd @ ("crawl" | "list" | "compare" | "migrate" | "validate-redirects" | "reextract"),
+            cmd @ ("crawl" | "list" | "compare" | "migrate" | "validate-redirects" | "reextract"
+            | "sample"),
         ) => {
             let result = match cmd {
                 "compare" => compare::cli(&rest),
                 "migrate" => crate::migrate::cli(&rest),
                 "validate-redirects" => crate::migrate::validate_cli(&rest),
                 "reextract" => crate::htmlstore::reextract_cli(&rest),
+                "sample" => crate::sample::cli(&rest),
                 _ => crawl_cmd(&rest),
             };
             result.unwrap_or_else(|e| {
