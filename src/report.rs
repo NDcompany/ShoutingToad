@@ -819,6 +819,173 @@ pub fn schema_csv_to<W: io::Write>(w: W, crawl: &Crawl) -> io::Result<W> {
     out.finish()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HreflangRow {
+    pub url: String,
+    pub hreflang: String,
+    pub alternate_url: String,
+    pub alt_status: String,
+    pub alt_indexable: String,
+    pub alt_self_canonical: String,
+    pub return_link: String,
+    pub code_valid: bool,
+}
+
+fn norm_url(raw: &str) -> String {
+    crate::crawler::normalize_url(raw)
+        .map(|u| u.to_string())
+        .unwrap_or_else(|_| raw.trim().to_string())
+}
+
+fn follow_hreflang_target<'a>(
+    pages: &'a [crate::model::Page],
+    by_url: &std::collections::HashMap<String, usize>,
+    start_idx: usize,
+) -> (Option<&'a crate::model::Page>, bool) {
+    let mut seen = HashSet::new();
+    let mut idx = start_idx;
+    let mut hops = 0usize;
+    loop {
+        if !seen.insert(idx) {
+            return (Some(&pages[idx]), true);
+        }
+        let p = &pages[idx];
+        match (&p.redirect_to, p.is_redirect()) {
+            (Some(next), true) => {
+                hops += 1;
+                if hops > 20 {
+                    return (Some(p), true);
+                }
+                match by_url.get(&norm_url(next)) {
+                    Some(&next_idx) => idx = next_idx,
+                    None => return (None, false),
+                }
+            }
+            _ => return (Some(p), false),
+        }
+    }
+}
+
+/// Build `hreflang.csv` rows for declaring pages (seeds and `--per-site-pages`, not alternates).
+pub fn hreflang_rows(pages: &[crate::model::Page]) -> Vec<HreflangRow> {
+    use crate::model::Source;
+    use std::collections::HashMap;
+
+    let mut by_url: HashMap<String, usize> = HashMap::with_capacity(pages.len());
+    for (i, p) in pages.iter().enumerate() {
+        by_url.entry(norm_url(&p.url)).or_insert(i);
+    }
+
+    // Distinguish redirects originating from seeds/per-site-pages from redirects of alternates.
+    let mut declaring_targets = HashSet::new();
+    for (i, p) in pages.iter().enumerate() {
+        if !matches!(p.source, None | Some(Source::Seed | Source::Link)) {
+            continue;
+        }
+        let mut cur = i;
+        let mut seen = HashSet::new();
+        while seen.insert(cur) && pages[cur].is_redirect() {
+            let Some(next) = pages[cur].redirect_to.as_deref() else {
+                break;
+            };
+            let Some(&next_idx) = by_url.get(&norm_url(next)) else {
+                break;
+            };
+            declaring_targets.insert(next_idx);
+            cur = next_idx;
+        }
+    }
+
+    let mut rows = Vec::new();
+    for (i, p) in pages.iter().enumerate() {
+        let is_declaring = matches!(p.source, None | Some(Source::Seed | Source::Link))
+            || (p.source == Some(Source::Redirect) && declaring_targets.contains(&i));
+        if !is_declaring {
+            continue;
+        }
+        let Some(h) = p.html.as_deref() else {
+            continue;
+        };
+        if h.hreflang.is_empty() {
+            continue;
+        }
+        let page_norm = norm_url(&p.url);
+        for (code, alt_raw) in &h.hreflang {
+            let alt_norm = norm_url(alt_raw);
+            let code_valid = crate::checks::valid_hreflang(code);
+            let mut alt_status = String::new();
+            let mut alt_indexable = String::new();
+            let mut alt_self_canonical = String::new();
+            let mut return_link = String::new();
+
+            if let Some(&alt_idx) = by_url.get(&alt_norm) {
+                if let (Some(f), false) = follow_hreflang_target(pages, &by_url, alt_idx) {
+                    if f.status != 0 && !f.blocked_by_robots {
+                        alt_status = f.status.to_string();
+                        if f.html.is_some() {
+                            alt_indexable = crate::audit::indexable(f).to_string();
+                        }
+                        let canon = f.canonical();
+                        if !canon.is_empty() {
+                            alt_self_canonical = (norm_url(canon) == norm_url(&f.url)).to_string();
+                        }
+                        return_link = f
+                            .html
+                            .as_deref()
+                            .is_some_and(|ah| {
+                                ah.hreflang
+                                    .iter()
+                                    .any(|(_, back)| norm_url(back) == page_norm)
+                            })
+                            .to_string();
+                    }
+                }
+            }
+
+            rows.push(HreflangRow {
+                url: p.url.clone(),
+                hreflang: code.clone(),
+                alternate_url: alt_norm,
+                alt_status,
+                alt_indexable,
+                alt_self_canonical,
+                return_link,
+                code_valid,
+            });
+        }
+    }
+    rows
+}
+
+pub fn hreflang_csv_to<W: io::Write>(w: W, rows: &[HreflangRow]) -> io::Result<W> {
+    let mut out = Csv::new(
+        w,
+        &[
+            "url",
+            "hreflang",
+            "alternate_url",
+            "alt_status",
+            "alt_indexable",
+            "alt_self_canonical",
+            "return_link",
+            "code_valid",
+        ],
+    )?;
+    for r in rows {
+        out.row(&[
+            &r.url,
+            &r.hreflang,
+            &r.alternate_url,
+            &r.alt_status,
+            &r.alt_indexable,
+            &r.alt_self_canonical,
+            &r.return_link,
+            &r.code_valid,
+        ])?;
+    }
+    out.finish()
+}
+
 pub fn suggestions_csv(s: &[Suggestion]) -> String {
     let mut out = row(&cells![
         "Address",
@@ -1343,5 +1510,89 @@ mod tests {
             "a.test,2,0,rate_limited,Too Many Requests,https://a.test/rl,1,1,\"Example Org, Root CA\",2026-01-01T00:00:00Z,2027-01-01T00:00:00Z,a.test;www.a.test,"
         );
         assert_eq!(lines[2], "b.test,1,1,,,,0,0,,,,,");
+    }
+
+    #[test]
+    fn rows_mark_missing_return() {
+        use crate::model::{HtmlData, Page, Source};
+
+        let en = Page {
+            id: 1,
+            url: "https://example.com/en".into(),
+            source: Some(Source::Seed),
+            is_internal: true,
+            status: 200,
+            html: Some(Box::new(HtmlData {
+                canonicals: vec!["https://example.com/en".into()],
+                hreflang: vec![
+                    ("en".into(), "https://example.com/en".into()),
+                    ("nl".into(), "https://example.com/nl".into()),
+                    ("fr".into(), "https://example.com/fr".into()),
+                    ("en-UK".into(), "https://example.com/unfetched".into()),
+                ],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let nl = Page {
+            id: 2,
+            url: "https://example.com/nl".into(),
+            source: Some(Source::Hreflang),
+            is_internal: true,
+            status: 200,
+            html: Some(Box::new(HtmlData {
+                canonicals: vec!["https://example.com/nl".into()],
+                hreflang: vec![
+                    ("en".into(), "https://example.com/en".into()),
+                    ("nl".into(), "https://example.com/nl".into()),
+                ],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let fr = Page {
+            id: 3,
+            url: "https://example.com/fr".into(),
+            source: Some(Source::Hreflang),
+            is_internal: true,
+            status: 200,
+            html: Some(Box::new(HtmlData {
+                canonicals: vec!["https://example.com/other".into()],
+                hreflang: vec![("fr".into(), "https://example.com/fr".into())],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+
+        let rows = hreflang_rows(&[en, nl, fr]);
+        assert_eq!(rows.len(), 4, "only seed page rows, not alternate pages");
+
+        assert_eq!(rows[0].hreflang, "en");
+        assert_eq!(rows[0].return_link, "true");
+        assert_eq!(rows[0].alt_status, "200");
+        assert_eq!(rows[0].alt_indexable, "true");
+        assert_eq!(rows[0].alt_self_canonical, "true");
+        assert!(rows[0].code_valid);
+
+        assert_eq!(rows[1].hreflang, "nl");
+        assert_eq!(rows[1].return_link, "true");
+        assert_eq!(rows[1].alt_status, "200");
+        assert_eq!(rows[1].alt_indexable, "true");
+        assert_eq!(rows[1].alt_self_canonical, "true");
+        assert!(rows[1].code_valid);
+
+        assert_eq!(rows[2].hreflang, "fr");
+        assert_eq!(rows[2].return_link, "false");
+        assert_eq!(rows[2].alt_status, "200");
+        assert_eq!(rows[2].alt_indexable, "false");
+        assert_eq!(rows[2].alt_self_canonical, "false");
+        assert!(rows[2].code_valid);
+
+        assert_eq!(rows[3].hreflang, "en-UK");
+        assert_eq!(rows[3].return_link, "");
+        assert_eq!(rows[3].alt_status, "");
+        assert_eq!(rows[3].alt_indexable, "");
+        assert_eq!(rows[3].alt_self_canonical, "");
+        assert!(!rows[3].code_valid);
     }
 }

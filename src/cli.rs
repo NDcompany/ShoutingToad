@@ -101,7 +101,7 @@ const OPT_CRAWL_TAIL: &str =
     --no-tech  Skip technology detection
     --contacts              Extract published role email addresses, social profiles and company IDs (writes contacts.csv)
     --format <csv|ndjson|both>  csv (default) writes the CSV and HTML reports; ndjson writes pages.ndjson, one JSON object per URL (see docs/ndjson.md); both writes all
-    --exports <LIST>  Files to write, comma-separated: report, issues, issue_urls, internal, inlinks, outlinks, images, redirects, ai_bots, accessibility, crawl, retry_pass, robots, hosts, tech, contacts, schema, or all (default all; list mode over 5,000 URLs leaves out inlinks, outlinks and images)
+    --exports <LIST>  Files to write, comma-separated: report, issues, issue_urls, internal, inlinks, outlinks, images, redirects, ai_bots, accessibility, crawl, retry_pass, robots, hosts, tech, contacts, schema, hreflang, or all (default all; list mode over 5,000 URLs leaves out inlinks, outlinks and images)
     --timings  Print how long each report file took to write
     --resume                Continue a run that stopped, in the same --out folder: list mode skips URLs already in pages.ndjson; a site crawl continues from checkpoint.json
     --quiet                 Only print the summary";
@@ -116,13 +116,14 @@ const OPT_VALIDATE_CRAWL: &str =
 const OPT_LIST: &str =
     "    --per-site-pages <N>    Also fetch up to N key pages of each listed site (price, contact, booking...), found from its homepage links
     --page-match <REGEX>    Link text or path words that pick the key pages, most wanted first (default: prices, booking, contact, about, team, services, menu words in several languages)
+    --follow-hreflang       Fetch hreflang alternates and check return links, writing hreflang.csv (crawl mode already queues internal alternates)
     --from-store <DIR>      Audit pages saved with --save-html (or by `wayback download`) instead of fetching live; external links and resources are not checked
     --wayback <TS|YEAR>     Audit each URL's Wayback Machine capture nearest TS (1 to 14 digits, or a 4-digit year); one reader at a time; external links and resources are not checked";
 
 const OUT_CRAWL: &str =
     "    crawl, list: report.html, issues.csv, issue_urls.csv, internal.csv, inlinks.csv,
         outlinks.csv, images.csv, redirects.csv, ai_bots.csv, robots.csv, hosts.csv,
-        tech.csv, contacts.csv, schema.csv, retry_pass.csv, accessibility.html, accessibility.csv, crawl.shoutingtoad (open in the app)
+        tech.csv, contacts.csv, schema.csv, hreflang.csv, retry_pass.csv, accessibility.html, accessibility.csv, crawl.shoutingtoad (open in the app)
     robots.csv: every host's robots.txt (status, rules for our user agent, sitemaps, AI bots blocked)
     hosts.csv: one row per host: pages tried and OK, the main error class and first error, rate limits, bot checks and the TLS certificate
     run.json: the version, the command, every setting, timings and error class counts
@@ -296,7 +297,7 @@ impl Format {
     }
 }
 
-const VALID_EXPORTS: [&str; 17] = [
+const VALID_EXPORTS: [&str; 18] = [
     "report",
     "issues",
     "issue_urls",
@@ -314,6 +315,7 @@ const VALID_EXPORTS: [&str; 17] = [
     "tech",
     "contacts",
     "schema",
+    "hreflang",
 ];
 
 fn parse_exports(raw: &str) -> Result<std::collections::HashSet<String>, String> {
@@ -359,6 +361,7 @@ fn export_key(filename: &str) -> &'static str {
         "tech.csv" => "tech",
         "contacts.csv" => "contacts",
         "schema.csv" => "schema",
+        "hreflang.csv" => "hreflang",
         _ => unreachable!("unknown export file {filename}"),
     }
 }
@@ -465,6 +468,7 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
                 cfg.page_match = val("--page-match")?;
                 page_match_set = true;
             }
+            "--follow-hreflang" => cfg.follow_hreflang = true,
             "--fail-on" => fail_on = Some(compare::parse_level(&val("--fail-on")?)?),
             "--fail-on-check" => fail_check_ids.push(val("--fail-on-check")?),
             "--rules" => rule_paths.push(PathBuf::from(val("--rules")?)),
@@ -725,6 +729,7 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
     let mut rate_limited = false;
     let custom_dns = !cfg.dns.is_empty() || !cfg.doh.is_empty();
     let contacts_on = cfg.contacts;
+    let follow_hreflang = cfg.follow_hreflang;
     let mut dns_resolver = None;
     if !seeds.is_empty() {
         let handle = crawler::start(seeds, list_mode, cfg)?;
@@ -841,6 +846,11 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
         |name: &str| File::create(out.join(name)).map(|f| BufWriter::with_capacity(1 << 20, f));
     let file = &file;
     let (c, a) = (&crawl, &audit);
+    let hreflang_rows = if follow_hreflang {
+        report::hreflang_rows(&c.pages)
+    } else {
+        Vec::new()
+    };
     type Export<'a> = (
         &'static str,
         Box<dyn FnOnce() -> std::io::Result<()> + Send + 'a>,
@@ -947,6 +957,13 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
         exports.push((
             "schema.csv",
             Box::new(move || report::schema_csv_to(file("schema.csv")?, c).map(drop)),
+        ));
+    }
+    if !hreflang_rows.is_empty() {
+        let rows = &hreflang_rows;
+        exports.push((
+            "hreflang.csv",
+            Box::new(move || report::hreflang_csv_to(file("hreflang.csv")?, rows).map(drop)),
         ));
     }
     let exports_filter = match exports_filter {

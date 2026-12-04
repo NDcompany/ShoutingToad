@@ -81,6 +81,8 @@ pub struct Config {
     pub per_site_pages: usize,
     /// Regex alternatives (most wanted first) to pick key pages in list mode.
     pub page_match: String,
+    /// Fetch hreflang alternates in list mode to check return links and write hreflang.csv.
+    pub follow_hreflang: bool,
     /// Run built-in technology and tracker detection on HTML pages.
     pub tech: bool,
     /// Extract role email addresses, social profiles, and company IDs on HTML pages.
@@ -139,6 +141,7 @@ impl Default for Config {
             retry_pass: true,
             per_site_pages: 0,
             page_match: DEFAULT_PAGE_MATCH.to_string(),
+            follow_hreflang: false,
             tech: true,
             contacts: false,
             fingerprints: String::new(),
@@ -218,6 +221,7 @@ struct Job {
     /// First URL of the redirect chain that led here; empty when this job starts one.
     origin: String,
     from_seed: Option<String>,
+    from_hreflang: bool,
     hops: u8,
     tries: u8,
     retries: u8,
@@ -232,6 +236,7 @@ impl Job {
             source,
             origin,
             from_seed: None,
+            from_hreflang: false,
             hops: 0,
             tries: 0,
             retries: 0,
@@ -1064,7 +1069,7 @@ fn worker(sh: Arc<Shared>) {
                         &job.url,
                         job.depth,
                         job.source,
-                        is_internal(&sh, &job.url),
+                        is_internal(&sh, &job.url) || job.from_hreflang,
                     );
                     page.from_seed = job.from_seed.clone();
                     page.error = Some("Internal error while processing this URL".into());
@@ -1643,7 +1648,7 @@ fn resource_page(
 }
 
 fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
-    let internal = is_internal(sh, &job.url);
+    let internal = is_internal(sh, &job.url) || job.from_hreflang;
     let mut page = base_page(sh, &job.url, job.depth, job.source, internal);
     page.from_seed = job.from_seed.clone();
     let mut found = Vec::new();
@@ -1752,6 +1757,7 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
             );
             next.hops = job.hops + 1;
             next.from_seed = job.from_seed.clone();
+            next.from_hreflang = job.from_hreflang;
             found.push(next);
         }
     }
@@ -1816,6 +1822,7 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
                 );
                 next.hops = job.hops + 1;
                 next.from_seed = job.from_seed.clone();
+                next.from_hreflang = job.from_hreflang;
                 found.push(next);
             }
         }
@@ -1830,7 +1837,11 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
             _ => Vec::new(),
         };
         let d = page.html.as_ref().unwrap();
-        if sh.list_mode && sh.cfg.per_site_pages > 0 && job.from_seed.is_none() {
+        if sh.list_mode
+            && sh.cfg.per_site_pages > 0
+            && job.from_seed.is_none()
+            && !job.from_hreflang
+        {
             let seed = if job.origin.is_empty() {
                 job.url.clone()
             } else {
@@ -1842,10 +1853,28 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
                 found.push(next);
             }
         }
+        if sh.list_mode && sh.cfg.follow_hreflang && !job.from_hreflang {
+            let mut queued_alts = HashSet::new();
+            for (_, alt) in &d.hreflang {
+                let Ok(norm) = normalize_url(alt) else {
+                    continue;
+                };
+                let u = norm.to_string();
+                if u == page.url || !queued_alts.insert(u.clone()) {
+                    continue;
+                }
+                let mut next = Job::new(u, 1, Source::Hreflang, String::new());
+                next.from_hreflang = true;
+                found.push(next);
+                if queued_alts.len() >= 30 {
+                    break;
+                }
+            }
+        }
         let follow_links = !sh.list_mode
             && next_depth <= sh.cfg.max_depth
             && (!page_nofollow || sh.cfg.follow_nofollow);
-        if follow_links || sh.cfg.check_external {
+        if !job.from_hreflang && (follow_links || sh.cfg.check_external) {
             for l in d.links.iter().chain(&js_links) {
                 if l.nofollow && !sh.cfg.follow_nofollow {
                     continue;
@@ -1869,7 +1898,7 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
                 }
             }
         }
-        if sh.cfg.check_resources {
+        if !job.from_hreflang && sh.cfg.check_resources {
             let res = d
                 .images
                 .iter()

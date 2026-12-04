@@ -2458,3 +2458,225 @@ fn contacts_off_by_default() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn follow_hreflang_writes_csv() {
+    let srv = Server::start(|b, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/robots.txt".into(),
+            Route::new(200, "text/plain", "User-agent: *\nAllow: /\n"),
+        );
+        s.insert(
+            "/en".into(),
+            Doc::good(b, "/en", "English")
+                .head(format!(
+                    r#"<link rel="alternate" hreflang="en" href="{b}/en">"#
+                ))
+                .head(format!(
+                    r#"<link rel="alternate" hreflang="nl" href="{b}/nl">"#
+                ))
+                .head(format!(
+                    r#"<link rel="alternate" hreflang="de" href="{b}/de">"#
+                ))
+                .route(),
+        );
+        s.insert(
+            "/nl".into(),
+            Doc::good(b, "/nl", "Nederlands")
+                .lang(Some("nl"))
+                .head(format!(
+                    r#"<link rel="alternate" hreflang="en" href="{b}/en">"#
+                ))
+                .head(format!(
+                    r#"<link rel="alternate" hreflang="nl" href="{b}/nl">"#
+                ))
+                .route(),
+        );
+        s.insert("/de".into(), error(404));
+        s
+    });
+
+    let dir = out_dir("follow_hreflang_writes");
+    std::fs::create_dir_all(&dir).unwrap();
+    let urls_file = dir.join("urls.txt");
+    let en_url = srv.url("/en");
+    let nl_url = srv.url("/nl");
+    let de_url = srv.url("/de");
+    std::fs::write(&urls_file, format!("{en_url}\n")).unwrap();
+
+    let out = dir.join("out");
+    let (code, stdout, stderr) = run(&[
+        "list",
+        urls_file.to_str().unwrap(),
+        "--follow-hreflang",
+        "--out",
+        out.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+
+    let csv = std::fs::read_to_string(out.join("hreflang.csv")).expect("hreflang.csv written");
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(
+        lines[0],
+        "url,hreflang,alternate_url,alt_status,alt_indexable,alt_self_canonical,return_link,code_valid"
+    );
+    assert_eq!(lines.len(), 4, "header + 3 rows from /en:\n{csv}");
+    assert_eq!(
+        lines[1],
+        format!("{en_url},en,{en_url},200,true,true,true,true")
+    );
+    assert_eq!(
+        lines[2],
+        format!("{en_url},nl,{nl_url},200,true,true,true,true")
+    );
+    assert_eq!(
+        lines[3],
+        format!("{en_url},de,{de_url},404,false,,false,true")
+    );
+
+    let internal = std::fs::read_to_string(out.join("internal.csv")).unwrap();
+    assert!(
+        internal
+            .lines()
+            .any(|l| l.starts_with(&format!("{nl_url},"))),
+        "internal.csv must list /nl:\n{internal}"
+    );
+    assert!(
+        internal
+            .lines()
+            .any(|l| l.starts_with(&format!("{de_url},"))),
+        "internal.csv must list /de:\n{internal}"
+    );
+
+    let crawl = Crawl::load(&out.join("crawl.shoutingtoad")).unwrap();
+    assert_eq!(
+        crawl
+            .pages
+            .iter()
+            .find(|p| p.url == nl_url)
+            .and_then(|p| p.source),
+        Some(Source::Hreflang)
+    );
+    assert_eq!(
+        crawl
+            .pages
+            .iter()
+            .find(|p| p.url == de_url)
+            .and_then(|p| p.source),
+        Some(Source::Hreflang)
+    );
+
+    let issue_urls = std::fs::read_to_string(out.join("issue_urls.csv")).unwrap();
+    assert!(
+        issue_urls
+            .lines()
+            .any(|l| l.starts_with("hreflang.to_error,") && l.ends_with(&en_url)),
+        "expected hreflang.to_error for {en_url}:\n{issue_urls}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn follow_hreflang_off_by_default() {
+    let srv = Server::start(|b, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/robots.txt".into(),
+            Route::new(200, "text/plain", "User-agent: *\nAllow: /\n"),
+        );
+        s.insert(
+            "/en".into(),
+            Doc::good(b, "/en", "English")
+                .head(format!(
+                    r#"<link rel="alternate" hreflang="en" href="{b}/en">"#
+                ))
+                .head(format!(
+                    r#"<link rel="alternate" hreflang="nl" href="{b}/nl">"#
+                ))
+                .route(),
+        );
+        s.insert("/nl".into(), Doc::good(b, "/nl", "Nederlands").route());
+        s
+    });
+
+    let dir = out_dir("follow_hreflang_off");
+    std::fs::create_dir_all(&dir).unwrap();
+    let urls_file = dir.join("urls.txt");
+    std::fs::write(&urls_file, format!("{}\n", srv.url("/en"))).unwrap();
+
+    let out = dir.join("out");
+    let (code, stdout, stderr) = run(&[
+        "list",
+        urls_file.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(!out.join("hreflang.csv").exists());
+    assert_eq!(srv.requests_to("/nl"), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn follow_hreflang_does_not_chain() {
+    let srv = Server::start(|b, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/robots.txt".into(),
+            Route::new(200, "text/plain", "User-agent: *\nAllow: /\n"),
+        );
+        s.insert(
+            "/en".into(),
+            Doc::good(b, "/en", "English")
+                .head(format!(
+                    r#"<link rel="alternate" hreflang="nl" href="{b}/nl">"#
+                ))
+                .route(),
+        );
+        s.insert(
+            "/nl".into(),
+            Doc::good(b, "/nl", "Nederlands")
+                .lang(Some("nl"))
+                .head(format!(
+                    r#"<link rel="alternate" hreflang="en" href="{b}/en">"#
+                ))
+                .head(format!(
+                    r#"<link rel="alternate" hreflang="fr" href="{b}/fr">"#
+                ))
+                .route(),
+        );
+        s.insert("/fr".into(), Doc::good(b, "/fr", "Francais").route());
+        s
+    });
+
+    let dir = out_dir("follow_hreflang_no_chain");
+    std::fs::create_dir_all(&dir).unwrap();
+    let urls_file = dir.join("urls.txt");
+    let en_url = srv.url("/en");
+    std::fs::write(&urls_file, format!("{en_url}\n")).unwrap();
+
+    let out = dir.join("out");
+    let (code, stdout, stderr) = run(&[
+        "list",
+        urls_file.to_str().unwrap(),
+        "--follow-hreflang",
+        "--out",
+        out.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert_eq!(srv.requests_to("/nl"), 1);
+    assert_eq!(srv.requests_to("/fr"), 0);
+
+    let csv = std::fs::read_to_string(out.join("hreflang.csv")).unwrap();
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines.len(), 2, "header + 1 row from /en only:\n{csv}");
+    assert!(lines[1].starts_with(&format!("{en_url},nl,")));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
