@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "ShoutingToad SEO Spider"
+type: software
+abstract: "The ShoutingToad SEO Spider is a website crawler that audits your site for over 300 SEO issues to help improve both SEO, and UX and more."
+authors:
+  - name: "N&D Co."
+    website: "https://ndcompany.in"
+    email: "contact@ndcompany.in"
+  - family-names: "Saha"
+    given-names: "Nakshatra Ranjan"
+license: AGPL-3.0-or-later
+repository-code: "https://github.com/NDcompany/ShoutingToad"
+url: "https://ndcompany.in/open-source/shoutingtoad"
+keywords:
+  - seo
+  - crawler
+  - spider
+  - audit
+  - technical-seo
