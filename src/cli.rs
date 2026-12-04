@@ -99,8 +99,9 @@ const OPT_CRAWL_TAIL: &str =
                             in a folder (repeatable; see docs/rule-packs.md)
     --fingerprints <FILE>  Extra technology fingerprints (TOML, see rules/fingerprints.toml); an entry with a built-in id replaces it
     --no-tech  Skip technology detection
+    --contacts              Extract published role email addresses, social profiles and company IDs (writes contacts.csv)
     --format <csv|ndjson|both>  csv (default) writes the CSV and HTML reports; ndjson writes pages.ndjson, one JSON object per URL (see docs/ndjson.md); both writes all
-    --exports <LIST>  Files to write, comma-separated: report, issues, issue_urls, internal, inlinks, outlinks, images, redirects, ai_bots, accessibility, crawl, retry_pass, robots, hosts, tech, schema, or all (default all; list mode over 5,000 URLs leaves out inlinks, outlinks and images)
+    --exports <LIST>  Files to write, comma-separated: report, issues, issue_urls, internal, inlinks, outlinks, images, redirects, ai_bots, accessibility, crawl, retry_pass, robots, hosts, tech, contacts, schema, or all (default all; list mode over 5,000 URLs leaves out inlinks, outlinks and images)
     --timings  Print how long each report file took to write
     --resume                Continue a run that stopped, in the same --out folder: list mode skips URLs already in pages.ndjson; a site crawl continues from checkpoint.json
     --quiet                 Only print the summary";
@@ -121,7 +122,7 @@ const OPT_LIST: &str =
 const OUT_CRAWL: &str =
     "    crawl, list: report.html, issues.csv, issue_urls.csv, internal.csv, inlinks.csv,
         outlinks.csv, images.csv, redirects.csv, ai_bots.csv, robots.csv, hosts.csv,
-        tech.csv, schema.csv, retry_pass.csv, accessibility.html, accessibility.csv, crawl.shoutingtoad (open in the app)
+        tech.csv, contacts.csv, schema.csv, retry_pass.csv, accessibility.html, accessibility.csv, crawl.shoutingtoad (open in the app)
     robots.csv: every host's robots.txt (status, rules for our user agent, sitemaps, AI bots blocked)
     hosts.csv: one row per host: pages tried and OK, the main error class and first error, rate limits, bot checks and the TLS certificate
     run.json: the version, the command, every setting, timings and error class counts
@@ -295,7 +296,7 @@ impl Format {
     }
 }
 
-const VALID_EXPORTS: [&str; 16] = [
+const VALID_EXPORTS: [&str; 17] = [
     "report",
     "issues",
     "issue_urls",
@@ -311,6 +312,7 @@ const VALID_EXPORTS: [&str; 16] = [
     "robots",
     "hosts",
     "tech",
+    "contacts",
     "schema",
 ];
 
@@ -355,6 +357,7 @@ fn export_key(filename: &str) -> &'static str {
         "robots.csv" => "robots",
         "hosts.csv" => "hosts",
         "tech.csv" => "tech",
+        "contacts.csv" => "contacts",
         "schema.csv" => "schema",
         _ => unreachable!("unknown export file {filename}"),
     }
@@ -467,6 +470,7 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
             "--rules" => rule_paths.push(PathBuf::from(val("--rules")?)),
             "--fingerprints" => cfg.fingerprints = val("--fingerprints")?,
             "--no-tech" => cfg.tech = false,
+            "--contacts" => cfg.contacts = true,
             "--from-store" => cfg.from_store = val("--from-store")?,
             "--wayback" => cfg.wayback = validate_ts(&val("--wayback")?, "--wayback")?,
             s if gate.option(s, &mut val)? => {}
@@ -720,6 +724,7 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
     };
     let mut rate_limited = false;
     let custom_dns = !cfg.dns.is_empty() || !cfg.doh.is_empty();
+    let contacts_on = cfg.contacts;
     let mut dns_resolver = None;
     if !seeds.is_empty() {
         let handle = crawler::start(seeds, list_mode, cfg)?;
@@ -930,6 +935,12 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
         exports.push((
             "tech.csv",
             Box::new(move || report::tech_csv_to(file("tech.csv")?, c).map(drop)),
+        ));
+    }
+    if contacts_on && c.pages.iter().any(|p| !p.contacts.is_empty()) {
+        exports.push((
+            "contacts.csv",
+            Box::new(move || report::contacts_csv_to(file("contacts.csv")?, c).map(drop)),
         ));
     }
     if c.pages.iter().any(|p| !p.schema.is_empty()) {

@@ -83,6 +83,8 @@ pub struct Config {
     pub page_match: String,
     /// Run built-in technology and tracker detection on HTML pages.
     pub tech: bool,
+    /// Extract role email addresses, social profiles, and company IDs on HTML pages.
+    pub contacts: bool,
     /// Extra technology fingerprints TOML file; empty = built-in only.
     pub fingerprints: String,
     /// Folder created by `--save-html` to replay instead of fetching live; empty = off.
@@ -138,6 +140,7 @@ impl Default for Config {
             per_site_pages: 0,
             page_match: DEFAULT_PAGE_MATCH.to_string(),
             tech: true,
+            contacts: false,
             fingerprints: String::new(),
             from_store: String::new(),
             wayback: String::new(),
@@ -1784,6 +1787,10 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
     if let Some(fp) = &sh.fingerprints {
         page.tech = fp.detect(&page.url, &resp.headers, &text);
         page.business = crate::fingerprints::business(&text, &page.tech);
+    }
+    if sh.cfg.contacts {
+        let links: Vec<String> = data.links.iter().map(|l| l.url.clone()).collect();
+        page.contacts = crate::contacts::extract(&text, &links);
     }
 
     // Error pages are parsed for reporting but their links are not followed.

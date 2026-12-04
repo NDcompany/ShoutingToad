@@ -8,6 +8,7 @@ pub mod backend;
 pub mod checks;
 pub mod cli;
 pub mod compare;
+pub mod contacts;
 pub mod crawler;
 pub mod cwv;
 pub mod dns;

@@ -1633,15 +1633,14 @@ fn wayback_list_mode_with_mock() {
         .iter()
         .position(|&h| h == "Archive Timestamp")
         .expect("Archive Timestamp column");
-    assert_eq!(ts_col, header.len() - 1);
     let row: Vec<&str> = lines
         .find(|l| l.starts_with(&format!("{orig_url},")))
         .unwrap_or_else(|| panic!("missing {orig_url} in internal.csv:\n{internal}"))
         .split(',')
         .collect();
     assert_eq!(row[status_col], "200");
-    // The description holds commas, so the last field is read from the end.
-    assert_eq!(row[row.len() - 1], ts);
+    // The description holds commas, so Archive Timestamp is read by its offset from the end.
+    assert_eq!(row[row.len() - (header.len() - ts_col)], ts);
 
     let run_json: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(out.join("run.json")).unwrap()).unwrap();
@@ -2317,4 +2316,145 @@ fn dns_and_doh_together_exit_1() {
         stderr.contains("--dns") && stderr.contains("--doh"),
         "{stderr}"
     );
+}
+
+#[test]
+fn contacts_flag_writes_csv() {
+    let srv = Server::start(|b, _, _| {
+        let mut s = Site::new();
+        let body = format!(
+            r#"<!DOCTYPE html><html lang="en"><head><title>Contacts {b}</title></head><body>
+                <a href="mailto:info@acme-test.nl">Info</a>
+                <p>Ask john.doe@acme-test.nl directly.</p>
+                <a href="https://www.facebook.com/acmebiz?ref=nav">Facebook</a>
+                <p>Registered KvK: 12345678</p>
+            </body></html>"#
+        );
+        s.insert("/".into(), html(body));
+        s
+    });
+
+    let dir = out_dir("contacts_flag");
+    std::fs::create_dir_all(&dir).unwrap();
+    let urls_file = dir.join("urls.txt");
+    let url = srv.url("/");
+    std::fs::write(&urls_file, format!("{url}\n")).unwrap();
+
+    let out = dir.join("out");
+    let (code, stdout, stderr) = run(&[
+        "list",
+        urls_file.to_str().unwrap(),
+        "--contacts",
+        "--out",
+        out.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+
+    let contacts_csv = std::fs::read_to_string(out.join("contacts.csv")).expect("contacts.csv");
+    let mut lines = contacts_csv.lines();
+    assert_eq!(lines.next().unwrap(), "url,kind,value,label,evidence");
+    let rows: Vec<&str> = lines.collect();
+    assert_eq!(rows.len(), 3, "unexpected contacts.csv:\n{contacts_csv}");
+    assert!(rows
+        .iter()
+        .any(|r| r.starts_with(&format!("{url},role_email,info@acme-test.nl,email,"))));
+    assert!(rows.iter().any(|r| r.starts_with(&format!(
+        "{url},social,https://www.facebook.com/acmebiz,facebook,"
+    ))));
+    assert!(rows
+        .iter()
+        .any(|r| r.starts_with(&format!("{url},company_id,12345678,KvK,"))));
+
+    let internal = std::fs::read_to_string(out.join("internal.csv")).unwrap();
+    let mut int_lines = internal.lines();
+    let header: Vec<&str> = int_lines.next().unwrap().split(',').collect();
+    let n = header.len();
+    assert_eq!(header[n - 2], "Role Emails");
+    assert_eq!(header[n - 1], "Social Profiles");
+    let row: Vec<&str> = int_lines
+        .find(|l| l.starts_with(&format!("{url},")))
+        .unwrap()
+        .split(',')
+        .collect();
+    assert_eq!(row[n - 2], "info@acme-test.nl");
+    assert_eq!(row[n - 1], "https://www.facebook.com/acmebiz");
+
+    for entry in std::fs::read_dir(&out).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            let bytes = std::fs::read(&path).unwrap();
+            let text = if path.extension().is_some_and(|e| e == "shoutingtoad") {
+                use std::io::Read;
+                let mut dec = flate2::read::GzDecoder::new(&bytes[..]);
+                let mut s = String::new();
+                if dec.read_to_string(&mut s).is_ok() {
+                    s
+                } else {
+                    String::from_utf8_lossy(&bytes).into_owned()
+                }
+            } else {
+                String::from_utf8_lossy(&bytes).into_owned()
+            };
+            assert!(
+                !text.contains("john.doe@acme-test.nl") && !text.contains("john.doe@"),
+                "personal email leaked into {}",
+                path.display()
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn contacts_off_by_default() {
+    let srv = Server::start(|b, _, _| {
+        let mut s = Site::new();
+        let body = format!(
+            r#"<!DOCTYPE html><html lang="en"><head><title>No Contacts {b}</title></head><body>
+                <a href="mailto:info@acme-test.nl">Info</a>
+                <a href="https://www.facebook.com/acmebiz">Facebook</a>
+                <p>KvK: 12345678</p>
+            </body></html>"#
+        );
+        s.insert("/".into(), html(body));
+        s
+    });
+
+    let dir = out_dir("contacts_default_off");
+    std::fs::create_dir_all(&dir).unwrap();
+    let urls_file = dir.join("urls.txt");
+    let url = srv.url("/");
+    std::fs::write(&urls_file, format!("{url}\n")).unwrap();
+
+    let out = dir.join("out");
+    let (code, stdout, stderr) = run(&[
+        "list",
+        urls_file.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(
+        !out.join("contacts.csv").exists(),
+        "contacts.csv must not be written without --contacts"
+    );
+
+    let internal = std::fs::read_to_string(out.join("internal.csv")).unwrap();
+    let mut int_lines = internal.lines();
+    let header: Vec<&str> = int_lines.next().unwrap().split(',').collect();
+    let n = header.len();
+    assert_eq!(header[n - 2], "Role Emails");
+    assert_eq!(header[n - 1], "Social Profiles");
+    let row: Vec<&str> = int_lines
+        .find(|l| l.starts_with(&format!("{url},")))
+        .unwrap()
+        .split(',')
+        .collect();
+    assert_eq!(row[n - 2], "");
+    assert_eq!(row[n - 1], "");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -311,6 +311,9 @@ pub struct Page {
     /// Flattened JSON-LD schema.org entities on HTML pages.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schema: Vec<SchemaEntity>,
+    /// Extracted role emails, social profiles, and company IDs (only when `--contacts` is on).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contacts: Vec<crate::contacts::ContactHit>,
     /// After JavaScript rendering (only when rendering was on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rendered: Option<Box<crate::render::Rendered>>,

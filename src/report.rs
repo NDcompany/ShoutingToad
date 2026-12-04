@@ -176,6 +176,8 @@ pub fn internal_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -> io::
             "Opening Hours",
             "Schema Types",
             "Archive Timestamp",
+            "Role Emails",
+            "Social Profiles",
         ])
         .copied()
         .collect::<Vec<_>>(),
@@ -215,6 +217,20 @@ pub fn internal_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -> io::
         let schema_types = h
             .map(|h| crate::schema::types(&h.json_ld).join("; "))
             .unwrap_or_default();
+        let role_emails = p
+            .contacts
+            .iter()
+            .filter(|c| c.kind == "role_email")
+            .map(|c| c.value.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        let social_profiles = p
+            .contacts
+            .iter()
+            .filter(|c| c.kind == "social")
+            .map(|c| c.value.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
         out.row(&[
             &p.url,
             &p.kind(),
@@ -281,6 +297,8 @@ pub fn internal_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -> io::
             &b.opening_hours,
             &schema_types,
             &p.archive_timestamp.as_deref().unwrap_or(""),
+            &role_emails,
+            &social_profiles,
         ])?;
     }
     out.finish()
@@ -744,6 +762,17 @@ pub fn tech_csv_to<W: io::Write>(w: W, crawl: &Crawl) -> io::Result<W> {
                 &t.version,
                 &t.evidence,
             ])?;
+        }
+    }
+    out.finish()
+}
+
+/// Write published contact, social profile, and company ID rows as CSV.
+pub fn contacts_csv_to<W: io::Write>(w: W, crawl: &Crawl) -> io::Result<W> {
+    let mut out = Csv::new(w, &["url", "kind", "value", "label", "evidence"])?;
+    for p in &crawl.pages {
+        for c in &p.contacts {
+            out.row(&[&p.url, &c.kind, &c.value, &c.label, &c.evidence])?;
         }
     }
     out.finish()

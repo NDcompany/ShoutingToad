@@ -39,6 +39,7 @@ The fields match the `Page` struct in `src/model.rs`:
 - `tech`: list of detected technology and tracker hits (`id`, `name`, `group`, `category`, `version`, `evidence`), omitted when empty.
 - `business`: extracted business signals (`booking_tool`, `ordering_tool`, `review_widget`, `maps`, `messaging`, `tel_links`, `prices_found`, `price_samples`, `opening_hours`), omitted when empty.
 - `schema`: flattened JSON-LD entities (`block`, `types`, `name`, `telephone`, `street`, `locality`, `region`, `postal_code`, `country`, `opening_hours`, `price_range`, `same_as`, `id`), omitted when empty; full JSON-LD blocks remain in `html.json_ld`.
+- `contacts`: list of extracted role email addresses, social profile links, and company IDs (`kind`, `value`, `label`, `evidence`) when `--contacts` is used, omitted when empty.
 - `rendered`: post-JavaScript render metrics and links when `--render` is enabled (omitted when absent).
 - `cwv`: Chrome UX Report field data when `--crux-key` is used (omitted when absent).
 
