@@ -5,6 +5,7 @@ pub mod app;
 pub mod archive;
 pub mod audit;
 pub mod backend;
+pub mod bundles;
 pub mod checks;
 pub mod cli;
 pub mod compare;

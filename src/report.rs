@@ -92,7 +92,10 @@ fn last_redirect_target<'a>(ctx: &crate::audit::Ctx<'a>, start: &'a crate::model
     &cur.url
 }
 
-fn final_dest<'a>(ctx: &crate::audit::Ctx<'a>, p: &'a crate::model::Page) -> (&'a str, String) {
+pub(crate) fn final_dest<'a>(
+    ctx: &crate::audit::Ctx<'a>,
+    p: &'a crate::model::Page,
+) -> (&'a str, String) {
     let status_or_empty = |page: &crate::model::Page| {
         if page.status == 0 || page.blocked_by_robots {
             String::new()

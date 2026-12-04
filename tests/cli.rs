@@ -2818,3 +2818,212 @@ fn sample_recheck_adds_columns() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn export_bundles_writes_one_file_per_page() {
+    let srv = Server::start(|b, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/".into(),
+            Doc::good(b, "/", "Toad Home")
+                .drop("<meta name=\"description\"")
+                .body(r#"<img src="/logo.png" alt="Toad logo" width="64" height="64"><a href="/about">About</a>"#)
+                .route(),
+        );
+        s.insert(
+            "/about".into(),
+            Doc::good(b, "/about", "About Toads").route(),
+        );
+        s.insert("/logo.png".into(), file("image/png", b"PNGDATA".to_vec()));
+        s
+    });
+    let dir = out_dir("export_bundles_ok");
+    std::fs::create_dir_all(&dir).unwrap();
+    let urls = dir.join("urls.txt");
+    std::fs::write(&urls, format!("{}\n{}\n", srv.url("/"), srv.url("/about"))).unwrap();
+
+    let crawl_out = dir.join("crawl");
+    let (code, stdout, stderr) = run(&[
+        "list",
+        urls.to_str().unwrap(),
+        "--out",
+        crawl_out.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+
+    let bundles_dir = dir.join("bundles");
+    let crawl_file = crawl_out.join("crawl.shoutingtoad");
+    let (code, stdout, stderr) = run(&[
+        "export-bundles",
+        crawl_file.to_str().unwrap(),
+        "--out",
+        bundles_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(stdout.contains("Wrote 2 bundles to"), "{stdout}");
+
+    let index_raw = std::fs::read_to_string(bundles_dir.join("index.json")).unwrap();
+    let index: serde_json::Value = serde_json::from_str(&index_raw).unwrap();
+    let arr = index.as_array().unwrap();
+    assert_eq!(arr.len(), 2, "{index}");
+
+    let home_entry = arr
+        .iter()
+        .find(|e| e["url"].as_str() == Some(srv.url("/").as_str()))
+        .expect("home entry in index.json");
+    let bundle_raw =
+        std::fs::read_to_string(bundles_dir.join(home_entry["file"].as_str().unwrap())).unwrap();
+    let bundle: serde_json::Value = serde_json::from_str(&bundle_raw).unwrap();
+    assert!(
+        bundle["title"]
+            .as_str()
+            .is_some_and(|t| t.contains("Toad Home")),
+        "{bundle}"
+    );
+    assert_eq!(bundle["images"][0]["alt"], "Toad logo");
+    assert!(
+        bundle["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == "description.missing"),
+        "{bundle}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_bundles_skips_non_html() {
+    let srv = Server::start(|b, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/".into(),
+            Doc::good(b, "/", "Only Html")
+                .body(r#"<img src="/pic.png" alt="Pic" width="10" height="10">"#)
+                .route(),
+        );
+        s.insert("/pic.png".into(), file("image/png", b"PNG".to_vec()));
+        s.insert("/missing".into(), error(404));
+        s
+    });
+    let dir = out_dir("export_bundles_skip");
+    std::fs::create_dir_all(&dir).unwrap();
+    let urls = dir.join("urls.txt");
+    std::fs::write(
+        &urls,
+        format!(
+            "{}\n{}\n{}\n",
+            srv.url("/"),
+            srv.url("/pic.png"),
+            srv.url("/missing")
+        ),
+    )
+    .unwrap();
+
+    let crawl_out = dir.join("crawl");
+    let (code, stdout, stderr) = run(&[
+        "list",
+        urls.to_str().unwrap(),
+        "--out",
+        crawl_out.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+
+    let bundles_dir = dir.join("bundles");
+    let (code, stdout, stderr) = run(&[
+        "export-bundles",
+        crawl_out.join("crawl.shoutingtoad").to_str().unwrap(),
+        "--out",
+        bundles_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(stdout.contains("Wrote 1 bundles to"), "{stdout}");
+
+    let index: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(bundles_dir.join("index.json")).unwrap())
+            .unwrap();
+    let arr = index.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["url"], srv.url("/"));
+
+    let files: Vec<_> = std::fs::read_dir(&bundles_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(files.len(), 2, "only index.json and 1 bundle: {files:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scan_json_is_valid_and_writes_nothing() {
+    let srv = Server::start(|b, _, _| clean_site(b));
+    let work = out_dir("scan_clean_cwd");
+    std::fs::create_dir_all(&work).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_shouting-toad"))
+        .current_dir(&work)
+        .args(["scan", &srv.url("/"), "--json"])
+        .output()
+        .expect("binary runs");
+    let code = out.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect("valid JSON on stdout");
+    assert_eq!(v["url"], srv.url("/"));
+    assert!(v["scanned_at"].is_string(), "{v}");
+    let pages = v["pages"].as_array().expect("pages array");
+    assert!((1..=3).contains(&pages.len()), "pages: {pages:?}");
+    let p0 = &pages[0];
+    for key in [
+        "url",
+        "status",
+        "final_url",
+        "title",
+        "meta_description",
+        "h1_count",
+        "word_count",
+        "indexable",
+        "issues",
+        "tech",
+        "business",
+        "schema_types",
+    ] {
+        assert!(p0.get(key).is_some(), "missing page key '{key}': {p0}");
+    }
+    assert!(v["issues"]["high"].is_u64(), "{v}");
+    assert!(v["issues"]["medium"].is_u64(), "{v}");
+    assert!(v["issues"]["low"].is_u64(), "{v}");
+    assert!(v["issues"]["top"].is_array(), "{v}");
+    assert_eq!(v["site"]["robots_txt"], 200);
+    assert!(v["site"]["sitemap_urls"].is_null(), "{v}");
+    assert_eq!(v["site"]["https"], false);
+    assert!(v["site"]["tls_error_class"].is_null(), "{v}");
+
+    let entries: Vec<_> = std::fs::read_dir(&work).unwrap().collect();
+    assert!(
+        entries.is_empty(),
+        "scan must not write files to working directory"
+    );
+
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn scan_bad_url_exits_1() {
+    let (code, _, stderr) = run(&["scan", "://bad-url"]);
+    assert_eq!(code, 1, "{stderr}");
+}
+
+#[test]
+fn scan_pages_range_is_checked() {
+    for bad in ["0", "11", "abc"] {
+        let (code, _, stderr) = run(&["scan", "https://example.com", "--pages", bad]);
+        assert_eq!(code, 1, "--pages {bad} should exit 1: {stderr}");
+    }
+}
