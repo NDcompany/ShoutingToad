@@ -109,6 +109,12 @@ fn visit_io_refs<T>(
 }
 
 fn classify_typed(err: &(dyn Error + 'static)) -> Option<ErrorClass> {
+    if let Some(dns) = err.downcast_ref::<crate::dns::DnsError>() {
+        return Some(match dns.kind {
+            crate::dns::DnsErrorKind::Nxdomain => ErrorClass::DnsNxdomain,
+            crate::dns::DnsErrorKind::Temporary => ErrorClass::DnsTemporary,
+        });
+    }
     if let Some(tls) = err.downcast_ref::<rustls::Error>() {
         return Some(classify_rustls(tls));
     }
@@ -173,30 +179,10 @@ fn classify_dns_chain(e: &(dyn Error + 'static)) -> Option<ErrorClass> {
         combined.push_str(&err.to_string().to_ascii_lowercase());
         None::<()>
     });
-    let is_dns = combined.contains("dns error")
-        || combined.contains("failed to lookup address")
-        || combined.contains("os error 11001")
-        || combined.contains("os error 11002")
-        || combined.contains("os error 11004");
-    if !is_dns {
-        return None;
-    }
-    if combined.contains("temporary failure")
-        || combined.contains("try again")
-        || combined.contains("os error 11002")
-    {
-        Some(ErrorClass::DnsTemporary)
-    } else if combined.contains("name or service not known")
-        || combined.contains("no such host is known")
-        || combined.contains("nodename nor servname")
-        || combined.contains("no address associated with hostname")
-        || combined.contains("os error 11001")
-        || combined.contains("os error 11004")
-    {
-        Some(ErrorClass::DnsNxdomain)
-    } else {
-        Some(ErrorClass::DnsTemporary)
-    }
+    crate::dns::classify_dns_text(&combined).map(|kind| match kind {
+        crate::dns::DnsErrorKind::Nxdomain => ErrorClass::DnsNxdomain,
+        crate::dns::DnsErrorKind::Temporary => ErrorClass::DnsTemporary,
+    })
 }
 
 #[cfg(test)]
@@ -247,5 +233,33 @@ mod tests {
 
         let win_nx = std::io::Error::other("No such host is known. (os error 11001)");
         assert_eq!(classify_chain(&win_nx), ErrorClass::DnsNxdomain);
+    }
+
+    #[test]
+    fn dns_error_is_classified() {
+        #[derive(Debug)]
+        struct ReqwestLike(Box<dyn Error + Send + Sync>);
+        impl fmt::Display for ReqwestLike {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("error trying to connect")
+            }
+        }
+        impl Error for ReqwestLike {
+            fn source(&self) -> Option<&(dyn Error + 'static)> {
+                Some(&*self.0)
+            }
+        }
+
+        let nx = ReqwestLike(Box::new(crate::dns::DnsError {
+            kind: crate::dns::DnsErrorKind::Nxdomain,
+            msg: "no such domain".into(),
+        }));
+        assert_eq!(classify_chain(&nx), ErrorClass::DnsNxdomain);
+
+        let temp = ReqwestLike(Box::new(crate::dns::DnsError {
+            kind: crate::dns::DnsErrorKind::Temporary,
+            msg: "timed out".into(),
+        }));
+        assert_eq!(classify_chain(&temp), ErrorClass::DnsTemporary);
     }
 }

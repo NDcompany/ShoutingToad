@@ -1030,6 +1030,8 @@ fn takes_value(opt: &str) -> bool {
             | "--threads"
             | "--delay"
             | "--timeout"
+            | "--dns"
+            | "--doh"
             | "--user-agent"
             | "--include"
             | "--exclude"

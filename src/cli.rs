@@ -59,6 +59,8 @@ const OPT_CRAWL_BODY: &str =
     --threads <N>           Concurrent requests (default 6)
     --delay <MS>            Minimum delay between requests to the same host, in milliseconds
     --timeout <SECS>        Request timeout (default 20)
+    --dns <IP[,IP]>         Custom DNS servers (IPv4, IPv6 or ip:port)
+    --doh <URL>             DNS-over-HTTPS server URL (must start with https://)
     --user-agent <UA>       Custom user agent
     --include <REGEX>       Only crawl internal URLs matching REGEX
     --exclude <REGEX>       Skip internal URLs matching REGEX";
@@ -398,6 +400,15 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
             }
             "--delay" => cfg.delay_ms = num(val("--delay")?, "--delay")? as u64,
             "--timeout" => cfg.timeout_secs = num(val("--timeout")?, "--timeout")? as u64,
+            "--dns" => {
+                let items = crate::dns::parse_server_list(&val("--dns")?)?;
+                cfg.dns = items.join(",");
+            }
+            "--doh" => {
+                let url = val("--doh")?;
+                crate::dns::validate_doh_url(&url)?;
+                cfg.doh = url.trim().to_string();
+            }
             "--user-agent" => cfg.user_agent = val("--user-agent")?,
             "--include" => cfg.include = val("--include")?,
             "--exclude" => cfg.exclude = val("--exclude")?,
@@ -464,6 +475,9 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
         }
     }
     gate.check()?;
+    if !cfg.dns.is_empty() && !cfg.doh.is_empty() {
+        return Err("--dns and --doh cannot be used together".into());
+    }
     if !list_mode && (cfg.per_site_pages > 0 || page_match_set) {
         return Err("--per-site-pages works with list only".into());
     }
@@ -705,8 +719,11 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
         ..Default::default()
     };
     let mut rate_limited = false;
+    let custom_dns = !cfg.dns.is_empty() || !cfg.doh.is_empty();
+    let mut dns_resolver = None;
     if !seeds.is_empty() {
         let handle = crawler::start(seeds, list_mode, cfg)?;
+        dns_resolver = handle.dns.clone();
         if !quiet {
             eprintln!("Crawling {} …", crawl.start_url);
         }
@@ -1078,6 +1095,12 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
             "error_classes".to_string(),
             serde_json::json!(error_classes),
         );
+        if let Some(resolver) = &dns_resolver {
+            let stats = resolver.stats();
+            if custom_dns || stats.lookups > 0 {
+                obj.insert("dns".to_string(), serde_json::json!(stats));
+            }
+        }
     }
     let run_json_bytes = serde_json::to_string_pretty(&run_json)
         .map_err(|e| format!("could not serialize run.json: {e}"))?;

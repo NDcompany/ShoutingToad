@@ -2150,3 +2150,171 @@ fn wayback_relink_without_index_exits_1() {
     assert!(stderr.contains("index.csv"), "{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+struct UdpDnsResponder {
+    port: u16,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl UdpDnsResponder {
+    fn start() -> Self {
+        use std::net::UdpSocket;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = sock.local_addr().unwrap().port();
+        sock.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            while !s.load(Ordering::Relaxed) {
+                let (len, peer) = match sock.recv_from(&mut buf) {
+                    Ok(r) => r,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let pkt = &buf[..len];
+                if pkt.len() < 12 {
+                    continue;
+                }
+                let mut pos = 12usize;
+                let mut labels = Vec::new();
+                let mut ok = true;
+                loop {
+                    let Some(&l) = pkt.get(pos) else {
+                        ok = false;
+                        break;
+                    };
+                    pos += 1;
+                    if l == 0 {
+                        break;
+                    }
+                    let l = l as usize;
+                    if l & 0xC0 != 0 || pos + l > pkt.len() {
+                        ok = false;
+                        break;
+                    }
+                    let Ok(lbl) = std::str::from_utf8(&pkt[pos..pos + l]) else {
+                        ok = false;
+                        break;
+                    };
+                    labels.push(lbl.to_ascii_lowercase());
+                    pos += l;
+                }
+                if !ok || pos + 4 > pkt.len() {
+                    continue;
+                }
+                let qtype = u16::from_be_bytes([pkt[pos], pkt[pos + 1]]);
+                let q_end = pos + 4;
+                let name = labels.join(".");
+                let is_nx = name.starts_with("nx.");
+                let answer_a = !is_nx && qtype == 1;
+                let mut resp = Vec::with_capacity(q_end + 16);
+                resp.extend_from_slice(&pkt[0..2]);
+                resp.push(0x84 | (pkt[2] & 0x79));
+                resp.push(if is_nx { 0x83 } else { 0x80 });
+                resp.extend_from_slice(&[0, 1]);
+                resp.extend_from_slice(&[0, if answer_a { 1 } else { 0 }]);
+                resp.extend_from_slice(&[0, 0, 0, 0]);
+                resp.extend_from_slice(&pkt[12..q_end]);
+                if answer_a {
+                    resp.extend_from_slice(&[0xC0, 0x0C]);
+                    resp.extend_from_slice(&1u16.to_be_bytes());
+                    resp.extend_from_slice(&1u16.to_be_bytes());
+                    resp.extend_from_slice(&60u32.to_be_bytes());
+                    resp.extend_from_slice(&4u16.to_be_bytes());
+                    resp.extend_from_slice(&[127, 0, 0, 1]);
+                }
+                let _ = sock.send_to(&resp, peer);
+            }
+        });
+        Self {
+            port,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for UdpDnsResponder {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[test]
+fn crawl_with_custom_dns() {
+    let srv = Server::start(|b, _, _| clean_site(b));
+    let dns = UdpDnsResponder::start();
+    let dir = out_dir("custom_dns");
+    let url = format!("http://site.test:{}/", srv.port);
+    let dns_arg = format!("127.0.0.1:{}", dns.port);
+
+    let (code, stdout, stderr) = run(&[
+        "crawl",
+        &url,
+        "--dns",
+        &dns_arg,
+        "--max-urls",
+        "1",
+        "--no-sitemaps",
+        "--no-ai-bots",
+        "--no-external",
+        "--out",
+        dir.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+
+    let internal = std::fs::read_to_string(dir.join("internal.csv")).unwrap();
+    let expected = format!("{url},HTML,200,");
+    assert!(
+        internal.lines().any(|l| l.starts_with(&expected)),
+        "internal.csv missing 200 row for {url}:\n{internal}"
+    );
+
+    let raw_run = std::fs::read_to_string(dir.join("run.json")).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&raw_run).unwrap();
+    let lookups = v["dns"]["lookups"].as_u64().unwrap_or(0);
+    assert!(lookups >= 1, "expected dns.lookups >= 1 in {v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dns_bad_server_exits_1() {
+    let (code, stdout, stderr) = run(&["crawl", "http://example.com/", "--dns", "bad-dns-server"]);
+    assert_eq!(code, 1, "{stdout}\n{stderr}");
+    assert!(stderr.contains("bad-dns-server"), "{stderr}");
+}
+
+#[test]
+fn dns_and_doh_together_exit_1() {
+    let (code, stdout, stderr) = run(&[
+        "crawl",
+        "http://example.com/",
+        "--dns",
+        "127.0.0.1",
+        "--doh",
+        "https://1.1.1.1/dns-query",
+    ]);
+    assert_eq!(code, 1, "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("--dns") && stderr.contains("--doh"),
+        "{stderr}"
+    );
+}

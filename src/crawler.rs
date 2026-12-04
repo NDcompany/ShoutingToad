@@ -89,6 +89,10 @@ pub struct Config {
     pub from_store: String,
     /// Wayback Machine timestamp (1 to 14 digits) to replay instead of fetching live; empty = off.
     pub wayback: String,
+    /// Custom DNS servers (comma-separated IP or IP:port); empty = system resolver.
+    pub dns: String,
+    /// DNS-over-HTTPS server URL (must start with `https://`); empty = off.
+    pub doh: String,
     /// First page id assigned by [`Shared::ids`] (used when resuming).
     #[serde(skip)]
     pub first_id: usize,
@@ -137,6 +141,8 @@ impl Default for Config {
             fingerprints: String::new(),
             from_store: String::new(),
             wayback: String::new(),
+            dns: String::new(),
+            doh: String::new(),
             first_id: 1,
             checkpoint: String::new(),
             checkpoint_every: 1000,
@@ -178,6 +184,7 @@ pub struct Handle {
     pub stop: Arc<AtomicBool>,
     pub pause: Arc<AtomicBool>,
     pub rate_limited: Arc<AtomicBool>,
+    pub dns: Option<Arc<crate::dns::CachingResolver>>,
 }
 
 pub fn normalize_url(raw: &str) -> Result<Url, String> {
@@ -514,13 +521,15 @@ pub fn start(seeds: Vec<String>, list_mode: bool, mut cfg: Config) -> Result<Han
         Box<dyn FetchBackend>,
         Arc<HostTable>,
         Arc<Mutex<HashMap<String, crate::tls::TlsCert>>>,
+        Option<Arc<crate::dns::CachingResolver>>,
     );
-    let (backend, hosts, tls): Parts = if has_store {
+    let (backend, hosts, tls, dns): Parts = if has_store {
         let b = SavedHtmlBackend::open(std::path::Path::new(cfg.from_store.trim()))?;
         (
             Box::new(b),
             Arc::new(HostTable::default()),
             Arc::new(Mutex::new(HashMap::new())),
+            None,
         )
     } else if has_wayback {
         let client = crate::archive::archive_client(&cfg.user_agent, cfg.timeout_secs);
@@ -530,8 +539,18 @@ pub fn start(seeds: Vec<String>, list_mode: bool, mut cfg: Config) -> Result<Han
             Box::new(b),
             Arc::new(HostTable::default()),
             Arc::new(Mutex::new(HashMap::new())),
+            None,
         )
     } else {
+        let servers = if cfg.dns.trim().is_empty() {
+            Vec::new()
+        } else {
+            crate::dns::parse_server_list(&cfg.dns)?
+        };
+        let resolver = Arc::new(crate::dns::CachingResolver::new(&crate::dns::DnsConfig {
+            servers,
+            doh: cfg.doh.trim().to_string(),
+        })?);
         let client = reqwest::blocking::Client::builder()
             .user_agent(cfg.user_agent.clone())
             .redirect(reqwest::redirect::Policy::none())
@@ -539,12 +558,13 @@ pub fn start(seeds: Vec<String>, list_mode: bool, mut cfg: Config) -> Result<Han
             .connect_timeout(Duration::from_secs(cfg.timeout_secs.clamp(1, 15)))
             .pool_max_idle_per_host(cfg.threads.max(1))
             .tls_info(true)
+            .dns_resolver(resolver.clone())
             .build()
             .map_err(|e| format!("Could not create HTTP client: {e}"))?;
         let b = LiveBackend::new(client, cfg.timeout_secs, delay, stop.clone());
         let hosts = b.hosts.clone();
         let tls = b.tls.clone();
-        (Box::new(b), hosts, tls)
+        (Box::new(b), hosts, tls, Some(resolver))
     };
     let shared = Arc::new(Shared {
         include: opt_regex(&cfg.include, "Include")?,
@@ -601,6 +621,7 @@ pub fn start(seeds: Vec<String>, list_mode: bool, mut cfg: Config) -> Result<Han
         stop,
         pause,
         rate_limited,
+        dns,
     })
 }
 
