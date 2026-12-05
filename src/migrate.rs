@@ -1060,6 +1060,7 @@ fn takes_value(opt: &str) -> bool {
             | "--fingerprints"
             | "--from-store"
             | "--wayback"
+            | "--warc"
     )
 }
 

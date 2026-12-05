@@ -29,4 +29,5 @@ pub mod rules;
 pub mod sample;
 pub mod schema;
 pub mod tls;
+pub mod warc;
 pub mod wcag;

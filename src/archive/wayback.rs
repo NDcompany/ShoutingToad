@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-/// Response header naming the backend that served a response (`"saved-html"` or `"wayback"`).
+/// Response header naming the backend that served a response (`"saved-html"`, `"wayback"` or `"warc"`).
 pub const SOURCE_HEADER: &str = "x-shoutingtoad-source";
 
 /// Response header carrying the 14-digit Wayback Machine capture timestamp.

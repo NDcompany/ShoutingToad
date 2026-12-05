@@ -3123,3 +3123,259 @@ fn scan_pages_range_is_checked() {
         assert_eq!(code, 1, "--pages {bad} should exit 1: {stderr}");
     }
 }
+
+fn warc_http_record(url: &str, date: &str, status: u16, reason: &str, html: &str) -> Vec<u8> {
+    use std::io::Write;
+    let mut http = Vec::new();
+    write!(
+        http,
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
+        html.len(),
+        html
+    )
+    .unwrap();
+    let mut rec = Vec::new();
+    write!(
+        rec,
+        "WARC/1.0\r\n\
+         WARC-Type: response\r\n\
+         WARC-Target-URI: {url}\r\n\
+         WARC-Date: {date}\r\n\
+         Content-Type: application/http; msgtype=response\r\n\
+         Content-Length: {}\r\n\
+         \r\n",
+        http.len()
+    )
+    .unwrap();
+    rec.extend_from_slice(&http);
+    rec.extend_from_slice(b"\r\n\r\n");
+    rec
+}
+
+#[test]
+fn list_warc_audits_every_url() {
+    let dir = out_dir("list_warc");
+    std::fs::create_dir_all(&dir).unwrap();
+    let warc_path = dir.join("site.warc");
+    let out = dir.join("out");
+
+    let url_a = "https://example.com/a";
+    let url_b = "https://example.com/b";
+    let html_a = format!(
+        "<!doctype html><html><head><title>Page A</title><meta name=\"description\" content=\"Desc A\"></head><body><h1>A</h1><a href=\"{url_b}\">B</a></body></html>"
+    );
+    let html_b = format!(
+        "<!doctype html><html><head><title>Page B</title><meta name=\"description\" content=\"Desc B\"></head><body><h1>B</h1><a href=\"{url_a}\">A</a></body></html>"
+    );
+    let mut warc = Vec::new();
+    warc.extend_from_slice(&warc_http_record(
+        url_a,
+        "2024-03-15T10:20:30Z",
+        200,
+        "OK",
+        &html_a,
+    ));
+    warc.extend_from_slice(&warc_http_record(
+        url_b,
+        "2024-03-15T10:21:00Z",
+        200,
+        "OK",
+        &html_b,
+    ));
+    std::fs::write(&warc_path, &warc).unwrap();
+
+    let (code, stdout, stderr) = run(&[
+        "list",
+        "--warc",
+        warc_path.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+
+    let internal = std::fs::read_to_string(out.join("internal.csv")).unwrap();
+    let mut lines = internal.lines();
+    let header: Vec<&str> = lines.next().unwrap().split(',').collect();
+    let status_col = header
+        .iter()
+        .position(|&h| h == "Status Code")
+        .expect("Status Code column");
+    let ts_col = header
+        .iter()
+        .position(|&h| h == "Archive Timestamp")
+        .expect("Archive Timestamp column");
+
+    for (u, expected_ts) in [(url_a, "20240315102030"), (url_b, "20240315102100")] {
+        let row: Vec<&str> = lines
+            .clone()
+            .find(|l| l.starts_with(&format!("{u},")))
+            .unwrap_or_else(|| panic!("missing {u} in internal.csv:\n{internal}"))
+            .split(',')
+            .collect();
+        assert_eq!(row[status_col], "200", "{u}");
+        assert_eq!(row[row.len() - (header.len() - ts_col)], expected_ts, "{u}");
+    }
+
+    let run_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out.join("run.json")).unwrap()).unwrap();
+    assert_eq!(run_json["backend"], "warc");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn list_warc_gz_works() {
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+
+    let dir = out_dir("list_warc_gz");
+    std::fs::create_dir_all(&dir).unwrap();
+    let warc_path = dir.join("site.warc.gz");
+    let out = dir.join("out");
+
+    let url_a = "https://example.com/gz-a";
+    let url_b = "https://example.com/gz-b";
+    let r1 = warc_http_record(
+        url_a,
+        "2024-05-01T01:02:03Z",
+        200,
+        "OK",
+        "<html><head><title>GZ A</title></head><body><h1>GZ A</h1></body></html>",
+    );
+    let r2 = warc_http_record(
+        url_b,
+        "2024-05-01T01:02:04Z",
+        200,
+        "OK",
+        "<html><head><title>GZ B</title></head><body><h1>GZ B</h1></body></html>",
+    );
+    let mut gz = Vec::new();
+    for rec in [r1, r2] {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&rec).unwrap();
+        gz.extend_from_slice(&enc.finish().unwrap());
+    }
+    std::fs::write(&warc_path, &gz).unwrap();
+
+    let (code, stdout, stderr) = run(&[
+        "list",
+        "--warc",
+        warc_path.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+
+    let internal = std::fs::read_to_string(out.join("internal.csv")).unwrap();
+    assert!(internal.contains(url_a), "{internal}");
+    assert!(internal.contains(url_b), "{internal}");
+    assert!(internal.contains("20240501010203"), "{internal}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn list_warc_with_url_list_reports_missing() {
+    let dir = out_dir("list_warc_urls");
+    std::fs::create_dir_all(&dir).unwrap();
+    let warc_path = dir.join("site.warc");
+    let urls_path = dir.join("urls.txt");
+    let out = dir.join("out");
+
+    let url_present = "https://example.com/present";
+    let url_missing = "https://example.com/missing";
+    let warc = warc_http_record(
+        url_present,
+        "2024-06-10T08:09:10Z",
+        200,
+        "OK",
+        "<html><head><title>Here</title></head><body><h1>Here</h1></body></html>",
+    );
+    std::fs::write(&warc_path, &warc).unwrap();
+    std::fs::write(&urls_path, format!("{url_present}\n{url_missing}\n")).unwrap();
+
+    let (code, stdout, stderr) = run(&[
+        "list",
+        urls_path.to_str().unwrap(),
+        "--warc",
+        warc_path.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+
+    let internal = std::fs::read_to_string(out.join("internal.csv")).unwrap();
+    let mut lines = internal.lines();
+    let header: Vec<&str> = lines.next().unwrap().split(',').collect();
+    let status_col = header
+        .iter()
+        .position(|&h| h == "Status Code")
+        .expect("Status Code column");
+    let text_col = header
+        .iter()
+        .position(|&h| h == "Status")
+        .expect("Status column");
+
+    let row_present: Vec<&str> = lines
+        .clone()
+        .find(|l| l.starts_with(&format!("{url_present},")))
+        .unwrap_or_else(|| panic!("missing {url_present}:\n{internal}"))
+        .split(',')
+        .collect();
+    assert_eq!(row_present[status_col], "200");
+
+    let row_missing: Vec<&str> = lines
+        .find(|l| l.starts_with(&format!("{url_missing},")))
+        .unwrap_or_else(|| panic!("missing {url_missing}:\n{internal}"))
+        .split(',')
+        .collect();
+    assert_eq!(row_missing[status_col], "404");
+    assert_eq!(row_missing[text_col], "Not in the saved pages");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn warc_conflicts_with_wayback_exit_1() {
+    let dir = out_dir("warc_conflict");
+    std::fs::create_dir_all(&dir).unwrap();
+    let urls_path = dir.join("urls.txt");
+    std::fs::write(&urls_path, "https://example.com/\n").unwrap();
+
+    let (code, _, stderr) = run(&[
+        "list",
+        urls_path.to_str().unwrap(),
+        "--warc",
+        "a.warc",
+        "--wayback",
+        "2024",
+    ]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(
+        stderr.contains("--warc") && stderr.contains("--wayback"),
+        "{stderr}"
+    );
+
+    let (code2, _, stderr2) = run(&[
+        "list",
+        urls_path.to_str().unwrap(),
+        "--warc",
+        "a.warc",
+        "--from-store",
+        "store_dir",
+    ]);
+    assert_eq!(code2, 1, "{stderr2}");
+    assert!(
+        stderr2.contains("--warc") && stderr2.contains("--from-store"),
+        "{stderr2}"
+    );
+
+    let (code_h, stdout_h, _) = run(&["list", "--help"]);
+    assert_eq!(code_h, 0);
+    assert!(stdout_h.contains("--warc"), "{stdout_h}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

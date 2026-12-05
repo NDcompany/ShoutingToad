@@ -1,8 +1,8 @@
 //! Multi-threaded spider. Fetches URLs, parses HTML and streams [`Page`]s out.
 
 use crate::backend::{
-    FetchBackend, FetchRequest, FetchResponse, LiveBackend, SavedHtmlBackend, WaybackBackend,
-    ACCEPT_HTML, ARCHIVE_TIMESTAMP_HEADER, ARCHIVE_URL_HEADER, HTML_LIMIT,
+    FetchBackend, FetchRequest, FetchResponse, LiveBackend, SavedHtmlBackend, WarcBackend,
+    WaybackBackend, ACCEPT_HTML, ARCHIVE_TIMESTAMP_HEADER, ARCHIVE_URL_HEADER, HTML_LIMIT,
 };
 use crate::hosts::{host_key, HostTable};
 use crate::model::{Page, RobotsInfo, RobotsRow, SiteInfo, SitemapInfo, Source};
@@ -93,6 +93,8 @@ pub struct Config {
     pub from_store: String,
     /// Wayback Machine timestamp (1 to 14 digits) to replay instead of fetching live; empty = off.
     pub wayback: String,
+    /// Local `.warc` or `.warc.gz` file to replay instead of fetching live; empty = off.
+    pub warc: String,
     /// Custom DNS servers (comma-separated IP or IP:port); empty = system resolver.
     pub dns: String,
     /// DNS-over-HTTPS server URL (must start with `https://`); empty = off.
@@ -149,6 +151,7 @@ impl Default for Config {
             fingerprints: String::new(),
             from_store: String::new(),
             wayback: String::new(),
+            warc: String::new(),
             dns: String::new(),
             doh: String::new(),
             dns_records: false,
@@ -496,14 +499,24 @@ fn pick_key_pages(
 pub fn start(seeds: Vec<String>, list_mode: bool, mut cfg: Config) -> Result<Handle, String> {
     let has_store = !cfg.from_store.trim().is_empty();
     let has_wayback = !cfg.wayback.trim().is_empty();
+    let has_warc = !cfg.warc.trim().is_empty();
     if has_store && has_wayback {
         return Err("--from-store and --wayback cannot be used together".into());
+    }
+    if has_warc && has_store {
+        return Err("--warc and --from-store cannot be used together".into());
+    }
+    if has_warc && has_wayback {
+        return Err("--warc and --wayback cannot be used together".into());
     }
     if has_store && !list_mode {
         return Err("--from-store works with list only".into());
     }
     if has_wayback && !list_mode {
         return Err("--wayback works with list only".into());
+    }
+    if has_warc && !list_mode {
+        return Err("--warc works with list only".into());
     }
 
     let mut urls = Vec::new();
@@ -536,7 +549,7 @@ pub fn start(seeds: Vec<String>, list_mode: bool, mut cfg: Config) -> Result<Han
         None
     };
     let delay = Duration::from_millis(cfg.delay_ms);
-    let replay = has_store || has_wayback;
+    let replay = has_store || has_wayback || has_warc;
     if has_wayback && cfg.threads > 1 {
         let _ = tx.send(Event::Log(format!(
             "Wayback replay uses 1 thread (one reader at a time); ignoring --threads {}",
@@ -562,6 +575,15 @@ pub fn start(seeds: Vec<String>, list_mode: bool, mut cfg: Config) -> Result<Han
         let client = crate::archive::archive_client(&cfg.user_agent, cfg.timeout_secs);
         let pacers = Arc::new(crate::archive::pace::ArchivePacers::default());
         let b = WaybackBackend::new(client, pacers, stop.clone(), cfg.wayback.trim());
+        (
+            Box::new(b),
+            Arc::new(HostTable::default()),
+            Arc::new(Mutex::new(HashMap::new())),
+            None,
+        )
+    } else if has_warc {
+        let idx = crate::warc::open(std::path::Path::new(cfg.warc.trim()))?;
+        let b = WarcBackend::new(idx);
         (
             Box::new(b),
             Arc::new(HostTable::default()),
