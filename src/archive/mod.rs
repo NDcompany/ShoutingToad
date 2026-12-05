@@ -3,6 +3,7 @@
 //! All requests go through [`archive_client`] with redirects disabled and are
 //! paced politely by [`pace::Pacer`].
 
+pub mod cc;
 pub mod cdx;
 pub mod cli;
 pub mod download;

@@ -1,8 +1,9 @@
 //! Multi-threaded spider. Fetches URLs, parses HTML and streams [`Page`]s out.
 
 use crate::backend::{
-    FetchBackend, FetchRequest, FetchResponse, LiveBackend, SavedHtmlBackend, WarcBackend,
-    WaybackBackend, ACCEPT_HTML, ARCHIVE_TIMESTAMP_HEADER, ARCHIVE_URL_HEADER, HTML_LIMIT,
+    CommonCrawlBackend, FetchBackend, FetchRequest, FetchResponse, LiveBackend, SavedHtmlBackend,
+    WarcBackend, WaybackBackend, ACCEPT_HTML, ARCHIVE_TIMESTAMP_HEADER, ARCHIVE_URL_HEADER,
+    HTML_LIMIT,
 };
 use crate::hosts::{host_key, HostTable};
 use crate::model::{Page, RobotsInfo, RobotsRow, SiteInfo, SitemapInfo, Source};
@@ -95,6 +96,8 @@ pub struct Config {
     pub wayback: String,
     /// Local `.warc` or `.warc.gz` file to replay instead of fetching live; empty = off.
     pub warc: String,
+    /// Common Crawl crawl id (e.g. `CC-MAIN-2023-50`) to replay instead of fetching live; empty = off.
+    pub cc_index: String,
     /// Custom DNS servers (comma-separated IP or IP:port); empty = system resolver.
     pub dns: String,
     /// DNS-over-HTTPS server URL (must start with `https://`); empty = off.
@@ -152,6 +155,7 @@ impl Default for Config {
             from_store: String::new(),
             wayback: String::new(),
             warc: String::new(),
+            cc_index: String::new(),
             dns: String::new(),
             doh: String::new(),
             dns_records: false,
@@ -495,29 +499,39 @@ fn pick_key_pages(
     out
 }
 
+pub(crate) fn check_replay_flags(list_mode: bool, cfg: &Config) -> Result<(), String> {
+    let flags = [
+        (!cfg.from_store.trim().is_empty(), "--from-store"),
+        (!cfg.wayback.trim().is_empty(), "--wayback"),
+        (!cfg.warc.trim().is_empty(), "--warc"),
+        (!cfg.cc_index.trim().is_empty(), "--cc-index"),
+    ];
+    let active: Vec<&str> = flags
+        .iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, f)| *f)
+        .collect();
+    if active.len() > 1 {
+        return Err(format!(
+            "{} and {} cannot be used together",
+            active[0], active[1]
+        ));
+    }
+    if let Some(&flag) = active.first() {
+        if !list_mode {
+            return Err(format!("{flag} works with list only"));
+        }
+    }
+    Ok(())
+}
+
 /// Start a crawl. `list_mode` audits exactly the given URLs without following links.
 pub fn start(seeds: Vec<String>, list_mode: bool, mut cfg: Config) -> Result<Handle, String> {
+    check_replay_flags(list_mode, &cfg)?;
     let has_store = !cfg.from_store.trim().is_empty();
     let has_wayback = !cfg.wayback.trim().is_empty();
     let has_warc = !cfg.warc.trim().is_empty();
-    if has_store && has_wayback {
-        return Err("--from-store and --wayback cannot be used together".into());
-    }
-    if has_warc && has_store {
-        return Err("--warc and --from-store cannot be used together".into());
-    }
-    if has_warc && has_wayback {
-        return Err("--warc and --wayback cannot be used together".into());
-    }
-    if has_store && !list_mode {
-        return Err("--from-store works with list only".into());
-    }
-    if has_wayback && !list_mode {
-        return Err("--wayback works with list only".into());
-    }
-    if has_warc && !list_mode {
-        return Err("--warc works with list only".into());
-    }
+    let has_cc = !cfg.cc_index.trim().is_empty();
 
     let mut urls = Vec::new();
     for s in seeds.iter().filter(|s| !s.trim().is_empty()) {
@@ -549,10 +563,15 @@ pub fn start(seeds: Vec<String>, list_mode: bool, mut cfg: Config) -> Result<Han
         None
     };
     let delay = Duration::from_millis(cfg.delay_ms);
-    let replay = has_store || has_wayback || has_warc;
-    if has_wayback && cfg.threads > 1 {
+    let replay = has_store || has_wayback || has_warc || has_cc;
+    if (has_wayback || has_cc) && cfg.threads > 1 {
+        let label = if has_wayback {
+            "Wayback"
+        } else {
+            "Common Crawl"
+        };
         let _ = tx.send(Event::Log(format!(
-            "Wayback replay uses 1 thread (one reader at a time); ignoring --threads {}",
+            "{label} replay uses 1 thread (one reader at a time); ignoring --threads {}",
             cfg.threads
         )));
         cfg.threads = 1;
@@ -584,6 +603,16 @@ pub fn start(seeds: Vec<String>, list_mode: bool, mut cfg: Config) -> Result<Han
     } else if has_warc {
         let idx = crate::warc::open(std::path::Path::new(cfg.warc.trim()))?;
         let b = WarcBackend::new(idx);
+        (
+            Box::new(b),
+            Arc::new(HostTable::default()),
+            Arc::new(Mutex::new(HashMap::new())),
+            None,
+        )
+    } else if has_cc {
+        let cc = crate::archive::cc::CcClient::new(cfg.cc_index.trim(), &cfg.user_agent)?
+            .with_stop(stop.clone());
+        let b = CommonCrawlBackend::new(cc);
         (
             Box::new(b),
             Arc::new(HostTable::default()),

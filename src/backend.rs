@@ -9,6 +9,7 @@
 //! - [`LiveBackend`]: live HTTP and HTTPS requests via `reqwest`.
 //! - [`SavedHtmlBackend`]: replay from a `--save-html` store.
 //! - [`WaybackBackend`]: replay from Wayback Machine captures.
+//! - [`CommonCrawlBackend`]: replay from Common Crawl index lookups and WARC ranges.
 //! - [`WarcBackend`]: replay from a local `.warc` or `.warc.gz` file.
 //!
 //! ```no_run
@@ -34,6 +35,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub use crate::archive::cc::CommonCrawlBackend;
 pub use crate::archive::wayback::{
     WaybackBackend, ARCHIVE_TIMESTAMP_HEADER, ARCHIVE_URL_HEADER, SOURCE_HEADER,
 };
@@ -94,7 +96,7 @@ impl FetchResponse {
 
 /// Pluggable transport that serves [`FetchRequest`]s for the crawler.
 pub trait FetchBackend: Send + Sync {
-    /// Short name for logs and run.json: "live", "saved-html", "wayback", "warc".
+    /// Short name for logs and run.json: "live", "saved-html", "wayback", "commoncrawl", "warc".
     fn name(&self) -> &'static str;
     /// Fetch the requested URL or return a classified [`FetchError`].
     fn fetch(&self, req: &FetchRequest) -> Result<FetchResponse, FetchError>;

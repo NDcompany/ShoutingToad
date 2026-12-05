@@ -2465,16 +2465,27 @@ fn contacts_flag_writes_csv() {
     let internal = std::fs::read_to_string(out.join("internal.csv")).unwrap();
     let mut int_lines = internal.lines();
     let header: Vec<&str> = int_lines.next().unwrap().split(',').collect();
-    let n = header.len();
-    assert_eq!(header[n - 2], "Role Emails");
-    assert_eq!(header[n - 1], "Social Profiles");
+    let role_col = header
+        .iter()
+        .position(|&h| h == "Role Emails")
+        .expect("Role Emails column");
+    let social_col = header
+        .iter()
+        .position(|&h| h == "Social Profiles")
+        .expect("Social Profiles column");
     let row: Vec<&str> = int_lines
         .find(|l| l.starts_with(&format!("{url},")))
         .unwrap()
         .split(',')
         .collect();
-    assert_eq!(row[n - 2], "info@acme-test.nl");
-    assert_eq!(row[n - 1], "https://www.facebook.com/acmebiz");
+    assert_eq!(
+        row[row.len() - (header.len() - role_col)],
+        "info@acme-test.nl"
+    );
+    assert_eq!(
+        row[row.len() - (header.len() - social_col)],
+        "https://www.facebook.com/acmebiz"
+    );
 
     for entry in std::fs::read_dir(&out).unwrap() {
         let path = entry.unwrap().path();
@@ -2541,16 +2552,21 @@ fn contacts_off_by_default() {
     let internal = std::fs::read_to_string(out.join("internal.csv")).unwrap();
     let mut int_lines = internal.lines();
     let header: Vec<&str> = int_lines.next().unwrap().split(',').collect();
-    let n = header.len();
-    assert_eq!(header[n - 2], "Role Emails");
-    assert_eq!(header[n - 1], "Social Profiles");
+    let role_col = header
+        .iter()
+        .position(|&h| h == "Role Emails")
+        .expect("Role Emails column");
+    let social_col = header
+        .iter()
+        .position(|&h| h == "Social Profiles")
+        .expect("Social Profiles column");
     let row: Vec<&str> = int_lines
         .find(|l| l.starts_with(&format!("{url},")))
         .unwrap()
         .split(',')
         .collect();
-    assert_eq!(row[n - 2], "");
-    assert_eq!(row[n - 1], "");
+    assert_eq!(row[row.len() - (header.len() - role_col)], "");
+    assert_eq!(row[row.len() - (header.len() - social_col)], "");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3376,6 +3392,298 @@ fn warc_conflicts_with_wayback_exit_1() {
     let (code_h, stdout_h, _) = run(&["list", "--help"]);
     assert_eq!(code_h, 0);
     assert!(stdout_h.contains("--warc"), "{stdout_h}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(raw).unwrap();
+    enc.finish().unwrap()
+}
+
+#[test]
+fn list_cc_index_audits_urls() {
+    let url_a = "https://example.com/cc-a";
+    let ts_a = "20231128102030";
+    let html_a = "<!doctype html><html><head><title>CC Page A</title><meta name=\"description\" content=\"CC desc\"></head><body><h1>CC A</h1></body></html>";
+    let warc_gz = gzip_bytes(&warc_http_record(
+        url_a,
+        "2023-11-28T10:20:30Z",
+        200,
+        "OK",
+        html_a,
+    ));
+    let filename = "crawl-data/CC-MAIN-2023-50/segments/1/warc/part-00000.warc.gz";
+    let offset = 2048u64;
+    let length = warc_gz.len() as u64;
+    let index_line = format!(
+        r#"{{"url":"{url_a}","timestamp":"{ts_a}","status":"200","mime":"text/html","filename":"{filename}","offset":"{offset}","length":"{length}","digest":"D1"}}"#
+    );
+
+    let index_srv = Server::start(move |_, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/CC-MAIN-2023-50-index".into(),
+            Route::new(200, "application/json", index_line),
+        );
+        s
+    });
+    let data_srv = Server::start(move |_, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            format!("/{filename}"),
+            Route::new(206, "application/octet-stream", warc_gz),
+        );
+        s
+    });
+
+    let dir = out_dir("list_cc_index");
+    std::fs::create_dir_all(&dir).unwrap();
+    let urls_path = dir.join("urls.txt");
+    std::fs::write(&urls_path, format!("{url_a}\n")).unwrap();
+    let out = dir.join("out");
+
+    let (code, stdout, stderr) = run_env(
+        &[
+            "list",
+            "--cc-index",
+            "CC-MAIN-2023-50",
+            "--urls",
+            urls_path.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--quiet",
+        ],
+        &[
+            ("SHOUTINGTOAD_CC_INDEX_BASE", &index_srv.base),
+            ("SHOUTINGTOAD_CC_DATA_BASE", &data_srv.base),
+            ("SHOUTINGTOAD_CC_PAUSE_MS", "5"),
+        ],
+    );
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+
+    let internal = std::fs::read_to_string(out.join("internal.csv")).unwrap();
+    let mut lines = internal.lines();
+    let header: Vec<&str> = lines.next().unwrap().split(',').collect();
+    let status_col = header
+        .iter()
+        .position(|&h| h == "Status Code")
+        .expect("Status Code column");
+    let ts_col = header
+        .iter()
+        .position(|&h| h == "Archive Timestamp")
+        .expect("Archive Timestamp column");
+    let source_col = header
+        .iter()
+        .position(|&h| h == "Source")
+        .expect("Source column");
+    let row: Vec<&str> = lines
+        .find(|l| l.starts_with(&format!("{url_a},")))
+        .unwrap_or_else(|| panic!("missing {url_a} in internal.csv:\n{internal}"))
+        .split(',')
+        .collect();
+    assert_eq!(row[status_col], "200");
+    assert_eq!(row[row.len() - (header.len() - ts_col)], ts_a);
+    assert_eq!(row[row.len() - (header.len() - source_col)], "commoncrawl");
+
+    let run_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out.join("run.json")).unwrap()).unwrap();
+    assert_eq!(run_json["backend"], "commoncrawl");
+    assert_eq!(run_json["settings"]["threads"], 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn list_cc_index_missing_url_reported() {
+    let url_present = "https://example.com/present";
+    let url_missing = "https://example.com/missing";
+    let ts = "20231128110000";
+    let warc_gz = gzip_bytes(&warc_http_record(
+        url_present,
+        "2023-11-28T11:00:00Z",
+        200,
+        "OK",
+        "<html><head><title>Present</title></head><body><h1>Present</h1></body></html>",
+    ));
+    let filename = "crawl-data/CC-MAIN-2023-50/segments/2/warc/part-00001.warc.gz";
+    let len = warc_gz.len() as u64;
+    let index_line = format!(
+        r#"{{"url":"{url_present}","timestamp":"{ts}","status":"200","mime":"text/html","filename":"{filename}","offset":"0","length":"{len}","digest":"D1"}}"#
+    );
+
+    let index_srv = Server::start(move |_, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/CC-MAIN-2023-50-index?url=https%3A%2F%2Fexample.com%2Fpresent&output=json&limit=50"
+                .into(),
+            Route::new(200, "application/json", index_line),
+        );
+        s
+    });
+    let data_srv = Server::start(move |_, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            format!("/{filename}"),
+            Route::new(206, "application/octet-stream", warc_gz),
+        );
+        s
+    });
+
+    let dir = out_dir("list_cc_missing");
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("out");
+
+    let (code, stdout, stderr) = run_env(
+        &[
+            "list",
+            "--cc-index",
+            "CC-MAIN-2023-50",
+            url_present,
+            url_missing,
+            "--out",
+            out.to_str().unwrap(),
+            "--quiet",
+        ],
+        &[
+            ("SHOUTINGTOAD_CC_INDEX_BASE", &index_srv.base),
+            ("SHOUTINGTOAD_CC_DATA_BASE", &data_srv.base),
+            ("SHOUTINGTOAD_CC_PAUSE_MS", "5"),
+        ],
+    );
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+
+    let internal = std::fs::read_to_string(out.join("internal.csv")).unwrap();
+    let mut lines = internal.lines();
+    let header: Vec<&str> = lines.next().unwrap().split(',').collect();
+    let status_col = header
+        .iter()
+        .position(|&h| h == "Status Code")
+        .expect("Status Code column");
+    let text_col = header
+        .iter()
+        .position(|&h| h == "Status")
+        .expect("Status column");
+    let source_col = header
+        .iter()
+        .position(|&h| h == "Source")
+        .expect("Source column");
+
+    let row_missing: Vec<&str> = lines
+        .find(|l| l.starts_with(&format!("{url_missing},")))
+        .unwrap_or_else(|| panic!("missing {url_missing} in internal.csv:\n{internal}"))
+        .split(',')
+        .collect();
+    assert_eq!(row_missing[status_col], "404");
+    assert_eq!(row_missing[text_col], "Not in the saved pages");
+    assert_eq!(
+        row_missing[row_missing.len() - (header.len() - source_col)],
+        "commoncrawl"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cc_index_conflicts_with_warc_exit_1() {
+    let dir = out_dir("cc_conflict");
+    std::fs::create_dir_all(&dir).unwrap();
+    let urls_path = dir.join("urls.txt");
+    std::fs::write(&urls_path, "https://example.com/\n").unwrap();
+
+    let (code, _, stderr) = run(&[
+        "list",
+        urls_path.to_str().unwrap(),
+        "--cc-index",
+        "CC-MAIN-2023-50",
+        "--warc",
+        "a.warc",
+    ]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(
+        stderr.contains("--cc-index") && stderr.contains("--warc"),
+        "{stderr}"
+    );
+
+    let (code_wb, _, stderr_wb) = run(&[
+        "list",
+        urls_path.to_str().unwrap(),
+        "--cc-index",
+        "CC-MAIN-2023-50",
+        "--wayback",
+        "2023",
+    ]);
+    assert_eq!(code_wb, 1, "{stderr_wb}");
+    assert!(
+        stderr_wb.contains("--cc-index") && stderr_wb.contains("--wayback"),
+        "{stderr_wb}"
+    );
+
+    let (code_st, _, stderr_st) = run(&[
+        "list",
+        urls_path.to_str().unwrap(),
+        "--cc-index",
+        "CC-MAIN-2023-50",
+        "--from-store",
+        "store_dir",
+    ]);
+    assert_eq!(code_st, 1, "{stderr_st}");
+    assert!(
+        stderr_st.contains("--cc-index") && stderr_st.contains("--from-store"),
+        "{stderr_st}"
+    );
+
+    let (code_bad, _, stderr_bad) = run(&[
+        "list",
+        urls_path.to_str().unwrap(),
+        "--cc-index",
+        "not-a-crawl",
+    ]);
+    assert_eq!(code_bad, 1, "{stderr_bad}");
+    assert!(stderr_bad.contains("CC-MAIN-"), "{stderr_bad}");
+
+    let (code_h, stdout_h, _) = run(&["list", "--help"]);
+    assert_eq!(code_h, 0);
+    assert!(stdout_h.contains("--cc-index"), "{stdout_h}");
+    assert!(stdout_h.contains("--urls"), "{stdout_h}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn list_cc_index_rate_limited_exits_4() {
+    let index_srv = Server::start(|_, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/CC-MAIN-2023-50-index".into(),
+            Route::new(503, "text/plain", "SlowDown"),
+        );
+        s
+    });
+    let dir = out_dir("list_cc_rl");
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("out");
+
+    let (code, _, stderr) = run_env(
+        &[
+            "list",
+            "--cc-index",
+            "CC-MAIN-2023-50",
+            "https://example.com/",
+            "--out",
+            out.to_str().unwrap(),
+            "--quiet",
+        ],
+        &[
+            ("SHOUTINGTOAD_CC_INDEX_BASE", &index_srv.base),
+            ("SHOUTINGTOAD_CC_DATA_BASE", &index_srv.base),
+            ("SHOUTINGTOAD_CC_PAUSE_MS", "5"),
+        ],
+    );
+    assert_eq!(code, 4, "{stderr}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

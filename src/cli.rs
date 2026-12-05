@@ -19,7 +19,7 @@ const USAGE_DESKTOP: &str = "    shouting-toad                         Open the 
 const USAGE_CRAWL: &str =
     "    shouting-toad crawl <URL> [OPTIONS]   Crawl a site and write reports";
 const USAGE_LIST: &str =
-    "    shouting-toad list <FILE> [OPTIONS]   Audit only the URLs in FILE (one per line)";
+    "    shouting-toad list <FILE> [OPTIONS]   Audit only the URLs in FILE (or --urls FILE, or URL...)";
 const USAGE_COMPARE: &str = "    shouting-toad compare <BEFORE> <AFTER> [--out DIR]
                                           Compare two saved crawls (.shoutingtoad)";
 const USAGE_MIGRATE: &str = "    shouting-toad migrate <OLD> <NEW> [--out DIR]
@@ -127,8 +127,10 @@ const OPT_LIST: &str =
     "    --per-site-pages <N>    Also fetch up to N key pages of each listed site (price, contact, booking...), found from its homepage links
     --page-match <REGEX>    Link text or path words that pick the key pages, most wanted first (default: prices, booking, contact, about, team, services, menu words in several languages)
     --follow-hreflang       Fetch hreflang alternates and check return links, writing hreflang.csv (crawl mode already queues internal alternates)
+    --urls <FILE>           File of URLs to audit (alias for the positional list file)
     --from-store <DIR>      Audit pages saved with --save-html (or by `wayback download`) instead of fetching live; external links and resources are not checked
     --wayback <TS|YEAR>     Audit each URL's Wayback Machine capture nearest TS (1 to 14 digits, or a 4-digit year); one reader at a time; external links and resources are not checked
+    --cc-index <CRAWL-ID>   Look up each URL in Common Crawl (e.g. CC-MAIN-2023-50) and audit its record; one reader at a time; external links and resources are not checked
     --warc <FILE>           Audit HTTP responses in a .warc or .warc.gz file instead of fetching live; external links and resources are not checked";
 
 const OUT_CRAWL: &str =
@@ -461,7 +463,8 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
     let mut exports_filter: Option<std::collections::HashSet<String>> = None;
     let mut timings = false;
     let mut resume = false;
-    let mut target: Option<String> = None;
+    let mut urls_file: Option<String> = None;
+    let mut positionals: Vec<String> = Vec::new();
     let mut crux = crate::cwv::CruxConfig::default();
     let mut max_local_errors: f64 = 3.0;
     let mut page_match_set = false;
@@ -558,12 +561,24 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
             "--fingerprints" => cfg.fingerprints = val("--fingerprints")?,
             "--no-tech" => cfg.tech = false,
             "--contacts" => cfg.contacts = true,
+            "--urls" => {
+                if !list_mode {
+                    return Err("--urls works with list only".into());
+                }
+                urls_file = Some(val("--urls")?);
+            }
             "--from-store" => cfg.from_store = val("--from-store")?,
             "--wayback" => cfg.wayback = validate_ts(&val("--wayback")?, "--wayback")?,
+            "--cc-index" => {
+                let id = val("--cc-index")?;
+                let trimmed = id.trim();
+                crate::archive::cc::validate_crawl_id(trimmed)?;
+                cfg.cc_index = trimmed.to_string();
+            }
             "--warc" => cfg.warc = val("--warc")?,
             s if gate.option(s, &mut val)? => {}
             s if s.starts_with("--") => return Err(format!("unknown option '{s}'")),
-            s => target = Some(s.to_string()),
+            s => positionals.push(s.to_string()),
         }
     }
     gate.check()?;
@@ -576,37 +591,26 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
     if page_match_set && cfg.per_site_pages == 0 {
         return Err("--page-match needs --per-site-pages".into());
     }
+    crawler::check_replay_flags(list_mode, &cfg)?;
     let has_store = !cfg.from_store.trim().is_empty();
     let has_wayback = !cfg.wayback.trim().is_empty();
     let has_warc = !cfg.warc.trim().is_empty();
-    if has_store && has_wayback {
-        return Err("--from-store and --wayback cannot be used together".into());
-    }
-    if has_warc && has_store {
-        return Err("--warc and --from-store cannot be used together".into());
-    }
-    if has_warc && has_wayback {
-        return Err("--warc and --wayback cannot be used together".into());
-    }
-    if !list_mode && has_store {
-        return Err("--from-store works with list only".into());
-    }
-    if !list_mode && has_wayback {
-        return Err("--wayback works with list only".into());
-    }
-    if !list_mode && has_warc {
-        return Err("--warc works with list only".into());
-    }
-    if has_store || has_wayback || has_warc {
+    let has_cc = !cfg.cc_index.trim().is_empty();
+    if has_store || has_wayback || has_warc || has_cc {
         // A replay holds only the listed pages: linked images, scripts and other sites would all
         // come back "not found", and each one would cost the archive two requests.
         cfg.check_external = false;
         cfg.check_resources = false;
     }
-    if has_wayback && cfg.threads > 1 {
+    if (has_wayback || has_cc) && cfg.threads > 1 {
+        let flag = if has_wayback {
+            "--wayback"
+        } else {
+            "--cc-index"
+        };
         if threads_set && !quiet {
             eprintln!(
-                "Note: --wayback uses 1 thread (one reader at a time); ignoring --threads {}",
+                "Note: {flag} uses 1 thread (one reader at a time); ignoring --threads {}",
                 cfg.threads
             );
         }
@@ -664,9 +668,12 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
         })
         .collect::<Result<Vec<usize>, String>>()?;
     let (target, mut seeds): (String, Vec<String>) = if list_mode {
-        if let Some(t) = target {
-            let urls = std::fs::read_to_string(&t)
-                .map_err(|e| format!("could not read {t}: {e}"))?
+        if urls_file.is_some() && !positionals.is_empty() {
+            return Err("--urls cannot be used with positional arguments".into());
+        }
+        let read_list_file = |path: &str| -> Result<(String, Vec<String>), String> {
+            let urls = std::fs::read_to_string(path)
+                .map_err(|e| format!("could not read {path}: {e}"))?
                 .lines()
                 .map(|l| l.trim().to_string())
                 .filter(|l| !l.is_empty() && !l.starts_with('#'))
@@ -678,7 +685,33 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
                     }
                 })
                 .collect();
-            (t, urls)
+            Ok((path.to_string(), urls))
+        };
+        if let Some(path) = urls_file {
+            read_list_file(&path)?
+        } else if !positionals.is_empty()
+            && positionals.iter().all(|s| {
+                s.get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+                    || s.get(..8)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+            })
+        {
+            let urls: Vec<String> = positionals
+                .iter()
+                .filter_map(|s| match crawler::normalize_url(s) {
+                    Ok(_) => Some(s.clone()),
+                    Err(e) => {
+                        eprintln!("warning: skipping {e}");
+                        None
+                    }
+                })
+                .collect();
+            (positionals[0].clone(), urls)
+        } else if positionals.len() > 1 {
+            return Err(format!("unexpected argument '{}'", positionals[1]));
+        } else if let Some(t) = positionals.into_iter().next() {
+            read_list_file(&t)?
         } else if has_warc {
             let idx = crate::warc::open(std::path::Path::new(cfg.warc.trim()))?;
             let mut urls: Vec<String> = idx
@@ -698,7 +731,10 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
             return Err("list needs a file of URLs".into());
         }
     } else {
-        let t = target.ok_or("crawl needs a URL")?;
+        if positionals.len() > 1 {
+            return Err(format!("unexpected argument '{}'", positionals[1]));
+        }
+        let t = positionals.into_iter().next().ok_or("crawl needs a URL")?;
         (t.clone(), vec![t])
     };
 
@@ -798,6 +834,8 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
         "wayback"
     } else if has_warc {
         "warc"
+    } else if has_cc {
+        "commoncrawl"
     } else {
         "live"
     };

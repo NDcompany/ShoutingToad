@@ -181,6 +181,7 @@ pub fn internal_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -> io::
             "Archive Timestamp",
             "Role Emails",
             "Social Profiles",
+            "Source",
         ])
         .copied()
         .collect::<Vec<_>>(),
@@ -302,6 +303,7 @@ pub fn internal_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -> io::
             &p.archive_timestamp.as_deref().unwrap_or(""),
             &role_emails,
             &social_profiles,
+            &p.header(crate::backend::SOURCE_HEADER).unwrap_or(""),
         ])?;
     }
     out.finish()
