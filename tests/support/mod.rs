@@ -522,6 +522,7 @@ pub fn crawl(seeds: &[String], list_mode: bool, cfg: Config) -> Crawl {
         {
             Event::Page(p) => c.pages.push(*p),
             Event::Site(s) => c.site = *s,
+            Event::DnsInfo(info) => c.dns_info = info,
             Event::Finished => break,
             // Shown by the test runner only when a test fails.
             Event::Log(l) => eprintln!("[crawl log] {l}"),

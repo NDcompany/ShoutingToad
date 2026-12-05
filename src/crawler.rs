@@ -97,6 +97,8 @@ pub struct Config {
     pub dns: String,
     /// DNS-over-HTTPS server URL (must start with `https://`); empty = off.
     pub doh: String,
+    /// Look up A, AAAA, CNAME chain, NS, MX and hosting guess per host into `hosts.csv`.
+    pub dns_records: bool,
     /// First page id assigned by [`Shared::ids`] (used when resuming).
     #[serde(skip)]
     pub first_id: usize,
@@ -149,6 +151,7 @@ impl Default for Config {
             wayback: String::new(),
             dns: String::new(),
             doh: String::new(),
+            dns_records: false,
             first_id: 1,
             checkpoint: String::new(),
             checkpoint_every: 1000,
@@ -181,6 +184,7 @@ pub enum Event {
         active: usize,
     },
     Site(Box<SiteInfo>),
+    DnsInfo(Vec<crate::dnsinfo::DnsInfo>),
     Log(String),
     Finished,
 }
@@ -292,6 +296,20 @@ impl Queue {
     }
 }
 
+#[derive(Default)]
+struct HostHeaders {
+    server: HashMap<String, usize>,
+    via: HashMap<String, usize>,
+}
+
+fn most_common_header(counts: &HashMap<String, usize>) -> String {
+    counts
+        .iter()
+        .max_by(|(ka, va), (kb, vb)| va.cmp(vb).then_with(|| kb.cmp(ka)))
+        .map(|(k, _)| k.clone())
+        .unwrap_or_default()
+}
+
 struct Shared {
     cfg: Config,
     list_mode: bool,
@@ -309,6 +327,7 @@ struct Shared {
     robots: Mutex<HashMap<String, Option<Arc<Robots>>>>,
     robots_rows: Mutex<HashMap<String, RobotsRow>>,
     tls: Arc<Mutex<HashMap<String, crate::tls::TlsCert>>>,
+    dns_hosts: Mutex<HashMap<String, HostHeaders>>,
     /// Grows when the start URL redirects to its www / non-www twin.
     internal_hosts: std::sync::RwLock<HashSet<String>>,
     root_domain: String,
@@ -613,6 +632,7 @@ pub fn start(seeds: Vec<String>, list_mode: bool, mut cfg: Config) -> Result<Han
         robots: Mutex::new(HashMap::new()),
         robots_rows: Mutex::new(HashMap::new()),
         tls,
+        dns_hosts: Mutex::new(HashMap::new()),
         internal_hosts: std::sync::RwLock::new(internal_hosts),
         root_domain,
         ai_sample: Default::default(),
@@ -782,7 +802,7 @@ fn run(sh: Arc<Shared>, seeds: Vec<Url>) {
         if sh.stop.load(Ordering::Relaxed) {
             for (job, mut page) in held {
                 finalize_retries(&mut page, &job);
-                let _ = sh.tx.send(Event::Page(Box::new(page)));
+                emit_page(&sh, page);
             }
         } else {
             sh.in_retry_pass.store(true, Ordering::Relaxed);
@@ -813,6 +833,34 @@ fn run(sh: Arc<Shared>, seeds: Vec<Url>) {
         .collect();
     site.tls.sort_by(|a, b| a.host.cmp(&b.host));
     let _ = sh.tx.send(Event::Site(Box::new(site.clone())));
+    if sh.cfg.dns_records && !sh.replay && !sh.stop.load(Ordering::Relaxed) {
+        let dns_hosts = std::mem::take(&mut *sh.dns_hosts.lock().unwrap());
+        let hosts: Vec<String> = dns_hosts.keys().cloned().collect();
+        let servers = if sh.cfg.dns.trim().is_empty() {
+            Vec::new()
+        } else {
+            crate::dns::parse_server_list(&sh.cfg.dns).unwrap_or_default()
+        };
+        let dns_cfg = crate::dns::DnsConfig {
+            servers,
+            doh: sh.cfg.doh.trim().to_string(),
+        };
+        let mut dns_info = crate::dnsinfo::lookup_hosts(&hosts, &dns_cfg);
+        for info in &mut dns_info {
+            if let Some(hh) = dns_hosts.get(&info.host) {
+                let server = most_common_header(&hh.server);
+                let via = most_common_header(&hh.via);
+                info.hosting_guess = crate::dnsinfo::hosting_guess(
+                    &info.cname_chain,
+                    &info.ns,
+                    &info.a,
+                    &server,
+                    &via,
+                );
+            }
+        }
+        let _ = sh.tx.send(Event::DnsInfo(dns_info));
+    }
     // List mode audits given URLs (often old, redirecting ones): no "site" to test bots on.
     if sh.cfg.ai_bots && !sh.list_mode && !sh.replay && !sh.stop.load(Ordering::Relaxed) {
         ai_phase(&sh, site, &seeds[0]);
@@ -1172,7 +1220,7 @@ fn worker(sh: Arc<Shared>) {
             }
             q.in_flight.retain(|(id, ..)| *id != flight_id);
             q.active -= 1;
-            let _ = sh.tx.send(Event::Page(Box::new(page)));
+            emit_page(&sh, page);
             (q.jobs.len() + q.delayed.len(), q.active)
         };
         sh.cv.notify_all();
@@ -1188,6 +1236,30 @@ fn worker(sh: Arc<Shared>) {
             write_checkpoint(&sh);
         }
     }
+}
+
+fn emit_page(sh: &Shared, page: Page) {
+    if sh.cfg.dns_records
+        && !sh.replay
+        && !matches!(page.source, Some(Source::Robots | Source::Sitemap))
+    {
+        let host = host_key(&page.url);
+        if !host.is_empty() {
+            let mut map = sh.dns_hosts.lock().unwrap();
+            let entry = map.entry(host).or_default();
+            if let Some(s) = page
+                .header("server")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                *entry.server.entry(s.to_ascii_lowercase()).or_insert(0) += 1;
+            }
+            if let Some(v) = page.header("via").map(str::trim).filter(|s| !s.is_empty()) {
+                *entry.via.entry(v.to_ascii_lowercase()).or_insert(0) += 1;
+            }
+        }
+    }
+    let _ = sh.tx.send(Event::Page(Box::new(page)));
 }
 
 fn finalize_retries(page: &mut Page, job: &Job) {
@@ -1984,6 +2056,7 @@ mod tests {
             robots: Mutex::new(HashMap::new()),
             robots_rows: Mutex::new(HashMap::new()),
             tls,
+            dns_hosts: Mutex::new(HashMap::new()),
             internal_hosts: std::sync::RwLock::new(set),
             root_domain,
             include: None,

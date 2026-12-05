@@ -690,6 +690,11 @@ pub fn hosts_csv_to<W: io::Write>(w: W, crawl: &Crawl) -> io::Result<W> {
         .iter()
         .map(|t| (t.host.as_str(), t))
         .collect();
+    let dns_by_host: HashMap<&str, &crate::dnsinfo::DnsInfo> = crawl
+        .dns_info
+        .iter()
+        .map(|d| (d.host.as_str(), d))
+        .collect();
 
     let mut out = Csv::new(
         w,
@@ -707,6 +712,13 @@ pub fn hosts_csv_to<W: io::Write>(w: W, crawl: &Crawl) -> io::Result<W> {
             "tls_valid_to",
             "tls_names",
             "tls_error_class",
+            "a",
+            "aaaa",
+            "cname_chain",
+            "ns",
+            "mx",
+            "hosting_guess",
+            "dns_error",
         ],
     )?;
 
@@ -727,6 +739,14 @@ pub fn hosts_csv_to<W: io::Write>(w: W, crawl: &Crawl) -> io::Result<W> {
         let tls_valid_to = cert.map(|c| c.valid_to.as_str()).unwrap_or("");
         let tls_names = cert.map(|c| c.names.join(";")).unwrap_or_default();
         let tls_error_class = agg.tls_error_class.map(|c| c.label()).unwrap_or("");
+        let dns = dns_by_host.get(agg.host.as_str()).copied();
+        let a = dns.map(|d| d.a.join(";")).unwrap_or_default();
+        let aaaa = dns.map(|d| d.aaaa.join(";")).unwrap_or_default();
+        let cname_chain = dns.map(|d| d.cname_chain.join(";")).unwrap_or_default();
+        let ns = dns.map(|d| d.ns.join(";")).unwrap_or_default();
+        let mx = dns.map(|d| d.mx.join(";")).unwrap_or_default();
+        let hosting_guess = dns.map(|d| d.hosting_guess.as_str()).unwrap_or("");
+        let dns_error = dns.map(|d| d.error.as_str()).unwrap_or("");
 
         out.row(&[
             &agg.host,
@@ -742,6 +762,13 @@ pub fn hosts_csv_to<W: io::Write>(w: W, crawl: &Crawl) -> io::Result<W> {
             &tls_valid_to,
             &tls_names,
             &tls_error_class,
+            &a,
+            &aaaa,
+            &cname_chain,
+            &ns,
+            &mx,
+            &hosting_guess,
+            &dns_error,
         ])?;
     }
     out.finish()
@@ -1496,6 +1523,16 @@ mod tests {
                 }],
                 ..Default::default()
             },
+            dns_info: vec![crate::dnsinfo::DnsInfo {
+                host: "a.test".into(),
+                a: vec!["192.0.2.1".into(), "192.0.2.2".into()],
+                aaaa: vec!["2001:db8::1".into()],
+                cname_chain: vec!["cdn.a.test".into()],
+                ns: vec!["ns1.cloudflare.com".into()],
+                mx: vec!["10 mail.a.test".into()],
+                hosting_guess: "Cloudflare".into(),
+                error: String::new(),
+            }],
             ..Default::default()
         };
 
@@ -1505,14 +1542,14 @@ mod tests {
         assert_eq!(lines.len(), 3, "{csv}");
         assert_eq!(
             lines[0],
-            "host,pages_tried,pages_ok,top_error_class,first_error,first_error_url,rate_limited,bot_checked,tls_issuer,tls_valid_from,tls_valid_to,tls_names,tls_error_class"
+            "host,pages_tried,pages_ok,top_error_class,first_error,first_error_url,rate_limited,bot_checked,tls_issuer,tls_valid_from,tls_valid_to,tls_names,tls_error_class,a,aaaa,cname_chain,ns,mx,hosting_guess,dns_error"
         );
         // Tie between rate_limited (id 3) and bot_checked (id 4): rate_limited was seen first.
         assert_eq!(
             lines[1],
-            "a.test,2,0,rate_limited,Too Many Requests,https://a.test/rl,1,1,\"Example Org, Root CA\",2026-01-01T00:00:00Z,2027-01-01T00:00:00Z,a.test;www.a.test,"
+            "a.test,2,0,rate_limited,Too Many Requests,https://a.test/rl,1,1,\"Example Org, Root CA\",2026-01-01T00:00:00Z,2027-01-01T00:00:00Z,a.test;www.a.test,,192.0.2.1;192.0.2.2,2001:db8::1,cdn.a.test,ns1.cloudflare.com,10 mail.a.test,Cloudflare,"
         );
-        assert_eq!(lines[2], "b.test,1,1,,,,0,0,,,,,");
+        assert_eq!(lines[2], "b.test,1,1,,,,0,0,,,,,,,,,,,,");
     }
 
     #[test]

@@ -113,54 +113,8 @@ impl CachingResolver {
         let doh = cfg.doh.trim();
         let has_servers = !cfg.servers.is_empty();
         let has_doh = !doh.is_empty();
-        if has_servers && has_doh {
-            return Err("--dns and --doh cannot be used together".into());
-        }
-
-        let backend = if has_servers {
-            let mut group = NameServerConfigGroup::with_capacity(cfg.servers.len() * 2);
-            for raw in &cfg.servers {
-                let addr = parse_server_addr(raw)?;
-                for protocol in [Protocol::Udp, Protocol::Tcp] {
-                    let mut ns = NameServerConfig::new(addr, protocol);
-                    ns.trust_negative_responses = true;
-                    group.push(ns);
-                }
-            }
-            Backend::Hickory(Box::new(build_hickory(group, timeout, attempts)))
-        } else if has_doh {
-            validate_doh_url(doh)?;
-            let parsed = Url::parse(doh).map_err(|e| format!("invalid --doh URL '{doh}': {e}"))?;
-            let raw_host = parsed
-                .host_str()
-                .ok_or_else(|| format!("--doh URL '{doh}' has no host"))?;
-            let host = raw_host.trim_start_matches('[').trim_end_matches(']');
-            let port = parsed.port().unwrap_or(443);
-            let addrs: Vec<SocketAddr> = (host, port)
-                .to_socket_addrs()
-                .map_err(|e| format!("could not resolve --doh host '{host}': {e}"))?
-                .collect();
-            if addrs.is_empty() {
-                return Err(format!(
-                    "could not resolve --doh host '{host}': no addresses returned"
-                ));
-            }
-            let path = parsed.path();
-            let endpoint = if path == "/" && !doh[8..].contains('/') {
-                "/dns-query".to_string()
-            } else if let Some(q) = parsed.query() {
-                format!("{path}?{q}")
-            } else {
-                path.to_string()
-            };
-            let mut group = NameServerConfigGroup::with_capacity(addrs.len());
-            for addr in addrs {
-                let mut ns = NameServerConfig::new(addr, Protocol::Https);
-                ns.tls_dns_name = Some(host.to_string());
-                ns.http_endpoint = Some(endpoint.clone());
-                ns.trust_negative_responses = true;
-                group.push(ns);
-            }
+        let backend = if has_servers || has_doh {
+            let group = build_name_server_group(cfg)?;
             Backend::Hickory(Box::new(build_hickory(group, timeout, attempts)))
         } else {
             Backend::System
@@ -333,6 +287,63 @@ fn build_hickory(
     resolver
 }
 
+pub(crate) fn build_name_server_group(cfg: &DnsConfig) -> Result<NameServerConfigGroup, String> {
+    let doh = cfg.doh.trim();
+    let has_servers = !cfg.servers.is_empty();
+    let has_doh = !doh.is_empty();
+    if has_servers && has_doh {
+        return Err("--dns and --doh cannot be used together".into());
+    }
+    if has_servers {
+        let mut group = NameServerConfigGroup::with_capacity(cfg.servers.len() * 2);
+        for raw in &cfg.servers {
+            let addr = parse_server_addr(raw)?;
+            for protocol in [Protocol::Udp, Protocol::Tcp] {
+                let mut ns = NameServerConfig::new(addr, protocol);
+                ns.trust_negative_responses = true;
+                group.push(ns);
+            }
+        }
+        return Ok(group);
+    }
+    if has_doh {
+        validate_doh_url(doh)?;
+        let parsed = Url::parse(doh).map_err(|e| format!("invalid --doh URL '{doh}': {e}"))?;
+        let raw_host = parsed
+            .host_str()
+            .ok_or_else(|| format!("--doh URL '{doh}' has no host"))?;
+        let host = raw_host.trim_start_matches('[').trim_end_matches(']');
+        let port = parsed.port().unwrap_or(443);
+        let addrs: Vec<SocketAddr> = (host, port)
+            .to_socket_addrs()
+            .map_err(|e| format!("could not resolve --doh host '{host}': {e}"))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!(
+                "could not resolve --doh host '{host}': no addresses returned"
+            ));
+        }
+        let path = parsed.path();
+        let endpoint = if path == "/" && !doh[8..].contains('/') {
+            "/dns-query".to_string()
+        } else if let Some(q) = parsed.query() {
+            format!("{path}?{q}")
+        } else {
+            path.to_string()
+        };
+        let mut group = NameServerConfigGroup::with_capacity(addrs.len());
+        for addr in addrs {
+            let mut ns = NameServerConfig::new(addr, Protocol::Https);
+            ns.tls_dns_name = Some(host.to_string());
+            ns.http_endpoint = Some(endpoint.clone());
+            ns.trust_negative_responses = true;
+            group.push(ns);
+        }
+        return Ok(group);
+    }
+    Ok(NameServerConfigGroup::new())
+}
+
 fn parse_server_addr(raw: &str) -> Result<SocketAddr, String> {
     let s = raw.trim();
     if let Ok(addr) = s.parse::<SocketAddr>() {
@@ -406,25 +417,52 @@ fn classify_known_dns_text(lower: &str) -> DnsErrorKind {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::net::UdpSocket;
-    use std::str::FromStr;
-    use std::sync::atomic::AtomicBool;
+pub(crate) mod test_dns {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::thread;
+    use std::time::Duration;
 
-    struct TestDnsServer {
-        addr: SocketAddr,
-        queries: Arc<AtomicUsize>,
-        drop_all: Arc<AtomicBool>,
+    pub(crate) enum TestRecord {
+        A(Ipv4Addr),
+        Aaaa(Ipv6Addr),
+        Cname(String),
+        Ns(String),
+        Mx(u16, String),
+    }
+
+    pub(crate) enum TestReply {
+        Drop,
+        Nxdomain,
+        Records(Vec<TestRecord>),
+    }
+
+    pub(crate) struct TestDnsServer {
+        pub(crate) addr: SocketAddr,
+        pub(crate) queries: Arc<AtomicUsize>,
+        pub(crate) drop_all: Arc<AtomicBool>,
         stop: Arc<AtomicBool>,
         handle: Option<thread::JoinHandle<()>>,
     }
 
-    use std::sync::atomic::AtomicUsize;
-
     impl TestDnsServer {
-        fn start() -> Self {
+        pub(crate) fn start() -> Self {
+            Self::start_with(|name, qtype| {
+                if name.starts_with("nx.") {
+                    TestReply::Nxdomain
+                } else if qtype == 1 {
+                    TestReply::Records(vec![TestRecord::A(Ipv4Addr::new(127, 0, 0, 1))])
+                } else {
+                    TestReply::Records(Vec::new())
+                }
+            })
+        }
+
+        pub(crate) fn start_with<F>(handler: F) -> Self
+        where
+            F: Fn(&str, u16) -> TestReply + Send + Sync + 'static,
+        {
             let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
             let addr = sock.local_addr().unwrap();
             sock.set_read_timeout(Some(Duration::from_millis(50)))
@@ -457,8 +495,10 @@ mod tests {
                     }
                     let pkt = &buf[..len];
                     if let Some((name, qtype, q_end)) = parse_qname_and_type(pkt) {
-                        let resp = build_response(pkt, &name, qtype, q_end);
-                        let _ = sock.send_to(&resp, peer);
+                        let reply = handler(&name, qtype);
+                        if let Some(resp) = build_response(pkt, q_end, reply) {
+                            let _ = sock.send_to(&resp, peer);
+                        }
                     }
                 }
             });
@@ -507,27 +547,61 @@ mod tests {
         Some((labels.join("."), qtype, pos + 4))
     }
 
-    fn build_response(pkt: &[u8], name: &str, qtype: u16, q_end: usize) -> Vec<u8> {
-        let is_nx = name.starts_with("nx.");
-        let answer_a = !is_nx && qtype == 1;
-        let mut out = Vec::with_capacity(q_end + 16);
+    fn encode_name(name: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        for label in name.trim_end_matches('.').split('.') {
+            if label.is_empty() {
+                continue;
+            }
+            out.push(label.len() as u8);
+            out.extend_from_slice(label.as_bytes());
+        }
+        out.push(0);
+        out
+    }
+
+    fn build_response(pkt: &[u8], q_end: usize, reply: TestReply) -> Option<Vec<u8>> {
+        let (is_nx, records) = match reply {
+            TestReply::Drop => return None,
+            TestReply::Nxdomain => (true, Vec::new()),
+            TestReply::Records(r) => (false, r),
+        };
+        let mut out = Vec::with_capacity(q_end + 64);
         out.extend_from_slice(&pkt[0..2]);
         out.push(0x84 | (pkt[2] & 0x79));
         out.push(if is_nx { 0x83 } else { 0x80 });
         out.extend_from_slice(&[0, 1]);
-        out.extend_from_slice(&[0, if answer_a { 1 } else { 0 }]);
+        out.extend_from_slice(&(records.len() as u16).to_be_bytes());
         out.extend_from_slice(&[0, 0, 0, 0]);
         out.extend_from_slice(&pkt[12..q_end]);
-        if answer_a {
+        for rec in records {
             out.extend_from_slice(&[0xC0, 0x0C]);
-            out.extend_from_slice(&1u16.to_be_bytes());
+            let (rtype, rdata): (u16, Vec<u8>) = match rec {
+                TestRecord::A(ip) => (1, ip.octets().to_vec()),
+                TestRecord::Aaaa(ip) => (28, ip.octets().to_vec()),
+                TestRecord::Cname(target) => (5, encode_name(&target)),
+                TestRecord::Ns(ns) => (2, encode_name(&ns)),
+                TestRecord::Mx(pref, ex) => {
+                    let mut d = pref.to_be_bytes().to_vec();
+                    d.extend_from_slice(&encode_name(&ex));
+                    (15, d)
+                }
+            };
+            out.extend_from_slice(&rtype.to_be_bytes());
             out.extend_from_slice(&1u16.to_be_bytes());
             out.extend_from_slice(&60u32.to_be_bytes());
-            out.extend_from_slice(&4u16.to_be_bytes());
-            out.extend_from_slice(&[127, 0, 0, 1]);
+            out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            out.extend_from_slice(&rdata);
         }
-        out
+        Some(out)
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_dns::TestDnsServer;
+    use super::*;
+    use std::str::FromStr;
 
     fn block_on<F: std::future::Future>(fut: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()

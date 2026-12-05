@@ -562,6 +562,9 @@ pub struct Crawl {
     pub finished: String,
     pub pages: Vec<Page>,
     pub site: SiteInfo,
+    /// Per-host DNS records and inferred hosting provider (only when `--dns-records` is on).
+    #[serde(default)]
+    pub dns_info: Vec<crate::dnsinfo::DnsInfo>,
 }
 
 impl Crawl {
@@ -576,6 +579,8 @@ impl Crawl {
             started: &'a str,
             finished: &'a str,
             site: &'a SiteInfo,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            dns_info: &'a Vec<crate::dnsinfo::DnsInfo>,
         }
         // exhaustive on purpose: a new Crawl field must be added to Head too
         let Crawl {
@@ -584,6 +589,7 @@ impl Crawl {
             finished,
             pages,
             site,
+            dns_info,
         } = self;
         let gz = gzip_member;
         let write = || -> std::io::Result<()> {
@@ -593,6 +599,7 @@ impl Crawl {
                 started,
                 finished,
                 site,
+                dns_info,
             })?;
             head.pop(); // closing brace: the pages follow
             head.extend_from_slice(br#","pages":["#);

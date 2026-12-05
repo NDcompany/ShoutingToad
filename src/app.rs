@@ -534,6 +534,7 @@ impl App {
                         self.audit_dirty = true;
                     }
                     Ok(Event::Site(s)) => self.crawl.site = *s,
+                    Ok(Event::DnsInfo(info)) => self.crawl.dns_info = info,
                     Ok(Event::Progress {
                         crawled, queued, ..
                     }) => {

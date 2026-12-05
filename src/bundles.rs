@@ -841,6 +841,7 @@ mod tests {
                 }),
                 ..Default::default()
             },
+            ..Default::default()
         };
         let audit = audit::run(&crawl);
         let v = build_scan_json(&crawl, &audit);

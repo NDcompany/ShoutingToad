@@ -2319,6 +2319,102 @@ fn dns_and_doh_together_exit_1() {
 }
 
 #[test]
+fn hosts_csv_has_dns_columns_with_flag() {
+    let srv = Server::start(|b, _, _| clean_site(b));
+    let dns = UdpDnsResponder::start();
+    let dir = out_dir("hosts_dns_with_flag");
+    let url = format!("http://site.test:{}/", srv.port);
+    let dns_arg = format!("127.0.0.1:{}", dns.port);
+
+    let (code, stdout, stderr) = run(&[
+        "crawl",
+        &url,
+        "--dns",
+        &dns_arg,
+        "--dns-records",
+        "--max-urls",
+        "1",
+        "--no-sitemaps",
+        "--no-ai-bots",
+        "--no-external",
+        "--out",
+        dir.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+
+    let hosts_csv = std::fs::read_to_string(dir.join("hosts.csv")).unwrap();
+    let mut lines = hosts_csv.lines();
+    let header: Vec<&str> = lines.next().unwrap().split(',').collect();
+    for col in [
+        "a",
+        "aaaa",
+        "cname_chain",
+        "ns",
+        "mx",
+        "hosting_guess",
+        "dns_error",
+    ] {
+        assert!(header.contains(&col), "missing column {col} in {header:?}");
+    }
+    let a_idx = header.iter().position(|&c| c == "a").unwrap();
+    let row: Vec<&str> = lines.next().expect("host row").split(',').collect();
+    assert_eq!(
+        row[a_idx], "127.0.0.1",
+        "expected A=127.0.0.1 in {hosts_csv}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hosts_csv_dns_columns_empty_without_flag() {
+    let srv = Server::start(|b, _, _| clean_site(b));
+    let dns = UdpDnsResponder::start();
+    let dir = out_dir("hosts_dns_without_flag");
+    std::fs::create_dir_all(&dir).unwrap();
+    let urls_file = dir.join("urls.txt");
+    let url = format!("http://site.test:{}/", srv.port);
+    std::fs::write(&urls_file, format!("{url}\n")).unwrap();
+    let out = dir.join("out");
+    let dns_arg = format!("127.0.0.1:{}", dns.port);
+
+    let (code, stdout, stderr) = run(&[
+        "list",
+        urls_file.to_str().unwrap(),
+        "--dns",
+        &dns_arg,
+        "--no-external",
+        "--out",
+        out.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+
+    let hosts_csv = std::fs::read_to_string(out.join("hosts.csv")).unwrap();
+    let mut lines = hosts_csv.lines();
+    let header: Vec<&str> = lines.next().unwrap().split(',').collect();
+    let row: Vec<&str> = lines.next().expect("host row").split(',').collect();
+    for col in [
+        "a",
+        "aaaa",
+        "cname_chain",
+        "ns",
+        "mx",
+        "hosting_guess",
+        "dns_error",
+    ] {
+        let idx = header
+            .iter()
+            .position(|&c| c == col)
+            .unwrap_or_else(|| panic!("missing column {col} in {header:?}"));
+        assert_eq!(row[idx], "", "expected empty {col} in {hosts_csv}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn contacts_flag_writes_csv() {
     let srv = Server::start(|b, _, _| {
         let mut s = Site::new();

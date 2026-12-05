@@ -70,6 +70,7 @@ const OPT_CRAWL_BODY: &str =
     --timeout <SECS>        Request timeout (default 20)
     --dns <IP[,IP]>         Custom DNS servers (IPv4, IPv6 or ip:port)
     --doh <URL>             DNS-over-HTTPS server URL (must start with https://)
+    --dns-records           Look up A, AAAA, CNAME chain, NS, MX and hosting guess per host into hosts.csv
     --user-agent <UA>       Custom user agent
     --include <REGEX>       Only crawl internal URLs matching REGEX
     --exclude <REGEX>       Skip internal URLs matching REGEX";
@@ -134,7 +135,7 @@ const OUT_CRAWL: &str =
         outlinks.csv, images.csv, redirects.csv, ai_bots.csv, robots.csv, hosts.csv,
         tech.csv, contacts.csv, schema.csv, hreflang.csv, retry_pass.csv, accessibility.html, accessibility.csv, crawl.shoutingtoad (open in the app)
     robots.csv: every host's robots.txt (status, rules for our user agent, sitemaps, AI bots blocked)
-    hosts.csv: one row per host: pages tried and OK, the main error class and first error, rate limits, bot checks and the TLS certificate
+    hosts.csv: one row per host: pages tried and OK, the main error class and first error, rate limits, bot checks, the TLS certificate, and (with --dns-records) a, aaaa, cname_chain, ns, mx, hosting_guess and dns_error
     run.json: the version, the command, every setting, timings and error class counts
     internal.csv ends with Error Class, Final URL and Final Status (empty when the final URL was never fetched or gave no response)
     --save-html: DIR/index.csv (url,final_url,status,content_type,fetched_at,bytes,
@@ -423,6 +424,7 @@ pub(crate) fn collect_events(
                 crawl.pages.push(*p);
             }
             Event::Site(s) => crawl.site = *s,
+            Event::DnsInfo(info) => crawl.dns_info = info,
             Event::Progress {
                 crawled, queued, ..
             } => {
@@ -492,6 +494,7 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
                 crate::dns::validate_doh_url(&url)?;
                 cfg.doh = url.trim().to_string();
             }
+            "--dns-records" => cfg.dns_records = true,
             "--user-agent" => cfg.user_agent = val("--user-agent")?,
             "--include" => cfg.include = val("--include")?,
             "--exclude" => cfg.exclude = val("--exclude")?,
@@ -976,7 +979,7 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
             Box::new(move || report::robots_csv_to(file("robots.csv")?, c).map(drop)),
         ));
     }
-    let write_hosts = list_mode || {
+    let write_hosts = list_mode || !c.dns_info.is_empty() || {
         let mut hosts = std::collections::HashSet::new();
         c.pages.iter().any(|p| {
             !matches!(

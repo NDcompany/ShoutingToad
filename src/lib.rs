@@ -13,6 +13,7 @@ pub mod contacts;
 pub mod crawler;
 pub mod cwv;
 pub mod dns;
+pub mod dnsinfo;
 pub mod entry;
 pub mod fingerprints;
 pub mod hosts;
