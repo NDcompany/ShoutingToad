@@ -1,15 +1,12 @@
 //! Per-host DNS record lookup (`A`, `AAAA`, `CNAME` chain, `NS`, `MX`) and hosting inference.
 
-use crate::dns::{build_name_server_group, DnsConfig};
-use hickory_resolver::config::{
-    LookupIpStrategy, NameServerConfig, NameServerConfigGroup, ResolveHosts, ResolverConfig,
-    ResolverOpts,
-};
-use hickory_resolver::name_server::TokioConnectionProvider;
+use crate::dns::{build_name_server_group, udp_and_tcp, DnsConfig};
+use hickory_resolver::config::{LookupIpStrategy, ResolveHosts, ResolverConfig, ResolverOpts};
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::net::NetError;
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
-use hickory_resolver::proto::xfer::Protocol;
 use hickory_resolver::system_conf::read_system_conf;
-use hickory_resolver::{Hosts, ResolveError, TokioResolver};
+use hickory_resolver::{Hosts, TokioResolver};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -99,12 +96,27 @@ pub(crate) fn lookup_hosts_with_timeout(
                 else {
                     return;
                 };
-                let mut resolver = TokioResolver::builder_with_config(
+                let built = TokioResolver::builder_with_config(
                     config.clone(),
-                    TokioConnectionProvider::default(),
+                    TokioRuntimeProvider::default(),
                 )
                 .with_options(opts.clone())
                 .build();
+                let mut resolver = match built {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let left = std::mem::take(&mut *queue.lock().unwrap());
+                        results
+                            .lock()
+                            .unwrap()
+                            .extend(left.into_iter().map(|host| DnsInfo {
+                                host,
+                                error: format!("could not set up the DNS resolver: {e}"),
+                                ..Default::default()
+                            }));
+                        return;
+                    }
+                };
                 resolver.set_hosts(Arc::new(Hosts::default()));
 
                 let mut local = Vec::new();
@@ -398,15 +410,9 @@ fn build_resolver_parts(
 }
 
 fn fallback_resolver_config() -> ResolverConfig {
-    let mut group = NameServerConfigGroup::with_capacity(4);
-    for ip in [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(9, 9, 9, 9)] {
-        let addr = SocketAddr::new(IpAddr::V4(ip), 53);
-        for protocol in [Protocol::Udp, Protocol::Tcp] {
-            let mut ns = NameServerConfig::new(addr, protocol);
-            ns.trust_negative_responses = true;
-            group.push(ns);
-        }
-    }
+    let group = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(9, 9, 9, 9)]
+        .map(|ip| udp_and_tcp(SocketAddr::new(IpAddr::V4(ip), 53)))
+        .to_vec();
     ResolverConfig::from_parts(None, Vec::new(), group)
 }
 
@@ -439,7 +445,7 @@ fn fqdn(host: &str) -> Result<Name, String> {
     Ok(name)
 }
 
-fn is_timeout_err(err: &ResolveError) -> bool {
+fn is_timeout_err(err: &NetError) -> bool {
     let lower = err.to_string().to_ascii_lowercase();
     lower.contains("timed out") || lower.contains("timeout")
 }
@@ -470,7 +476,7 @@ async fn lookup_one(resolver: &TokioResolver, host_key: &str) -> DnsInfo {
 
     match resolver.lookup(qname.clone(), RecordType::A).await {
         Ok(lookup) => {
-            for r in lookup.iter() {
+            for r in lookup.answers().iter().map(|r| &r.data) {
                 if let RData::A(ip) = r {
                     let s = ip.0.to_string();
                     if !info.a.contains(&s) {
@@ -492,7 +498,7 @@ async fn lookup_one(resolver: &TokioResolver, host_key: &str) -> DnsInfo {
 
     match resolver.lookup(qname, RecordType::AAAA).await {
         Ok(lookup) => {
-            for r in lookup.iter() {
+            for r in lookup.answers().iter().map(|r| &r.data) {
                 if let RData::AAAA(ip) = r {
                     let s = ip.0.to_string();
                     if !info.aaaa.contains(&s) {
@@ -522,10 +528,15 @@ async fn lookup_one(resolver: &TokioResolver, host_key: &str) -> DnsInfo {
         };
         match resolver.lookup(name, RecordType::CNAME).await {
             Ok(lookup) => {
-                let Some(target) = lookup.iter().find_map(|r| match r {
-                    RData::CNAME(c) => Some(clean_dns_name(&c.0)),
-                    _ => None,
-                }) else {
+                let Some(target) = lookup
+                    .answers()
+                    .iter()
+                    .map(|r| &r.data)
+                    .find_map(|r| match r {
+                        RData::CNAME(c) => Some(clean_dns_name(&c.0)),
+                        _ => None,
+                    })
+                else {
                     break;
                 };
                 if target.is_empty() || !seen.insert(target.clone()) {
@@ -554,7 +565,7 @@ async fn lookup_one(resolver: &TokioResolver, host_key: &str) -> DnsInfo {
         match resolver.lookup(name, RecordType::NS).await {
             Ok(lookup) => {
                 let mut found = Vec::new();
-                for r in lookup.iter() {
+                for r in lookup.answers().iter().map(|r| &r.data) {
                     if let RData::NS(ns) = r {
                         let s = clean_dns_name(&ns.0);
                         if !s.is_empty() && !found.contains(&s) {
@@ -592,11 +603,11 @@ async fn lookup_one(resolver: &TokioResolver, host_key: &str) -> DnsInfo {
             match resolver.lookup(name, RecordType::MX).await {
                 Ok(lookup) => {
                     let mut items: Vec<(u16, String)> = Vec::new();
-                    for r in lookup.iter() {
+                    for r in lookup.answers().iter().map(|r| &r.data) {
                         if let RData::MX(mx) = r {
-                            let ex = clean_dns_name(mx.exchange());
+                            let ex = clean_dns_name(&mx.exchange);
                             if !ex.is_empty() {
-                                items.push((mx.preference(), ex));
+                                items.push((mx.preference, ex));
                             }
                         }
                     }

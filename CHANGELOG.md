@@ -5,6 +5,7 @@
 ### Fixed
 
 - URLs that failed because of the computer running the crawl (its network or DNS) no longer count as broken links or "Connection Failed" issues. They have their own check, "Failed on Our Side, Not Checked", and their status says so and names the address tried.
+- The DNS library (hickory-resolver, now 0.26) and serde_json are updated past their published security advisories. The one that applied to ShoutingToad: with `--dns`, `--doh` or `--dns-records`, a malformed DNS reply could make it reserve far more memory than the reply needs.
 
 ## 1.1.1
 
