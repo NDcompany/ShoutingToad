@@ -981,6 +981,8 @@ pub fn pack_files(path: &Path) -> Result<Vec<PathBuf>, Problem> {
             p.is_file()
                 && p.extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+                && p.file_name()
+                    .is_none_or(|n| !n.eq_ignore_ascii_case("fingerprints.toml"))
         })
         .collect();
     f.sort();

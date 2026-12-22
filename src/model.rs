@@ -101,6 +101,9 @@ pub struct HtmlData {
     pub amphtml: Option<String>,
     pub is_amp: bool,
     pub meta_refresh: Option<String>,
+    /// A `<meta http-equiv="Content-Security-Policy">` with a policy in it.
+    #[serde(default)]
+    pub csp_meta: bool,
     pub base_href: Option<String>,
 
     pub h1: Vec<String>,
@@ -177,6 +180,91 @@ pub struct HtmlData {
     pub rule_probes: Box<[u16]>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TechHit {
+    pub id: String,
+    pub name: String,
+    pub group: String,
+    pub category: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub version: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub evidence: String,
+}
+
+/// Extracted business signals (booking, ordering, reviews, maps, messaging, phone, prices, hours).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BusinessInfo {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub booking_tool: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub ordering_tool: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub review_widget: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub maps: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub messaging: String,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub tel_links: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub prices_found: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub price_samples: Vec<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub opening_hours: String,
+}
+
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
+}
+
+impl BusinessInfo {
+    pub fn is_empty(&self) -> bool {
+        self.booking_tool.is_empty()
+            && self.ordering_tool.is_empty()
+            && self.review_widget.is_empty()
+            && self.maps.is_empty()
+            && self.messaging.is_empty()
+            && self.tel_links == 0
+            && self.prices_found == 0
+            && self.price_samples.is_empty()
+            && self.opening_hours.is_empty()
+    }
+}
+
+/// Flattened JSON-LD schema.org entity.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SchemaEntity {
+    pub block: usize,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub types: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub telephone: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub street: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub locality: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub region: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub postal_code: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub country: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub opening_hours: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub price_range: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub same_as: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub id: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Page {
     pub id: usize,
@@ -188,6 +276,12 @@ pub struct Page {
     pub status: u16,
     pub status_text: String,
     pub error: Option<String>,
+    #[serde(default)]
+    pub error_class: Option<crate::net::ErrorClass>,
+    #[serde(default)]
+    pub retries: u8,
+    #[serde(default)]
+    pub first_error_class: Option<crate::net::ErrorClass>,
     pub blocked_by_robots: bool,
     pub content_type: String,
     pub headers: Vec<(String, String)>,
@@ -202,6 +296,27 @@ pub struct Page {
     pub html: Option<Box<HtmlData>>,
     pub custom_search_hits: usize,
     pub custom_extract: Vec<String>,
+    /// Listed seed URL this page was picked from when `--per-site-pages` is used.
+    #[serde(default)]
+    pub from_seed: Option<String>,
+    /// Raw archive playback URL when fetched from an archive replay backend.
+    #[serde(default)]
+    pub archive_url: Option<String>,
+    /// Capture timestamp when fetched from an archive replay backend.
+    #[serde(default)]
+    pub archive_timestamp: Option<String>,
+    /// Detected technologies and trackers on HTML pages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tech: Vec<TechHit>,
+    /// Extracted business signals (booking, reviews, maps, prices, opening hours).
+    #[serde(default, skip_serializing_if = "BusinessInfo::is_empty")]
+    pub business: BusinessInfo,
+    /// Flattened JSON-LD schema.org entities on HTML pages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schema: Vec<SchemaEntity>,
+    /// Extracted role emails, social profiles, and company IDs (only when `--contacts` is on).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contacts: Vec<crate::contacts::ContactHit>,
     /// After JavaScript rendering (only when rendering was on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rendered: Option<Box<crate::render::Rendered>>,
@@ -397,10 +512,30 @@ pub struct RobotsInfo {
     pub noindex_lines: usize,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RobotsRow {
+    pub host: String,
+    pub url: String,
+    pub status: u16,
+    pub error_class: Option<crate::net::ErrorClass>,
+    pub bytes: usize,
+    pub redirected: bool,
+    pub group: String,
+    pub allow_rules: usize,
+    pub disallow_rules: usize,
+    pub crawl_delay: Option<f32>,
+    pub sitemaps: Vec<String>,
+    pub ai_bots_blocked: Vec<String>,
+}
+
 /// Site-wide facts gathered outside normal page fetching.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SiteInfo {
     pub robots: Option<RobotsInfo>,
+    #[serde(default)]
+    pub robots_files: Vec<RobotsRow>,
+    #[serde(default)]
+    pub tls: Vec<crate::tls::TlsCert>,
     pub sitemaps: Vec<SitemapInfo>,
     pub sitemap_urls: Vec<String>,
     /// False in list mode, where sitemaps are not looked for.
@@ -430,6 +565,9 @@ pub struct Crawl {
     pub finished: String,
     pub pages: Vec<Page>,
     pub site: SiteInfo,
+    /// Per-host DNS records and inferred hosting provider (only when `--dns-records` is on).
+    #[serde(default)]
+    pub dns_info: Vec<crate::dnsinfo::DnsInfo>,
 }
 
 impl Crawl {
@@ -444,6 +582,8 @@ impl Crawl {
             started: &'a str,
             finished: &'a str,
             site: &'a SiteInfo,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            dns_info: &'a Vec<crate::dnsinfo::DnsInfo>,
         }
         // exhaustive on purpose: a new Crawl field must be added to Head too
         let Crawl {
@@ -452,6 +592,7 @@ impl Crawl {
             finished,
             pages,
             site,
+            dns_info,
         } = self;
         let gz = gzip_member;
         let write = || -> std::io::Result<()> {
@@ -461,6 +602,7 @@ impl Crawl {
                 started,
                 finished,
                 site,
+                dns_info,
             })?;
             head.pop(); // closing brace: the pages follow
             head.extend_from_slice(br#","pages":["#);

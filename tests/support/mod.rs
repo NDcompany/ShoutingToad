@@ -28,6 +28,8 @@ pub struct Route {
     pub drop: bool,
     /// Served instead when the User-Agent contains the needle (first match wins).
     pub by_ua: Vec<(String, Route)>,
+    /// Stateful sequence of routes, one per request, repeating the last.
+    pub seq: Option<(std::sync::Arc<std::sync::atomic::AtomicUsize>, Vec<Route>)>,
 }
 
 pub const SECURE_HEADERS: [(&str, &str); 6] = [
@@ -111,6 +113,17 @@ pub fn file(content_type: &str, body: impl Into<Vec<u8>>) -> Route {
         .header("ETag", "\"v1\"")
 }
 
+/// Stateful route: answers `routes` in order, one per request, then repeats the last one.
+pub fn sequence(routes: Vec<Route>) -> Route {
+    Route {
+        seq: Some((
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            routes,
+        )),
+        ..Default::default()
+    }
+}
+
 pub type Site = HashMap<String, Route>;
 
 pub fn gz(data: &[u8]) -> Vec<u8> {
@@ -189,6 +202,16 @@ impl Server {
     pub fn request_count(&self) -> usize {
         self.log.lock().unwrap().len()
     }
+
+    /// Number of requests whose target equals `target`.
+    pub fn requests_to(&self, target: &str) -> usize {
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, _, t, _)| t == target)
+            .count()
+    }
 }
 
 /// A port with nothing listening on it.
@@ -198,6 +221,47 @@ pub fn closed_port() -> u16 {
         .local_addr()
         .unwrap()
         .port()
+}
+
+/// TLS server on 127.0.0.1:0 using the given DER certificate and key.
+pub fn tls_server(cert_der: &[u8], key_der: &[u8]) -> u16 {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    let cert = CertificateDer::from(cert_der.to_vec());
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der.to_vec()));
+    let config = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for s in listener.incoming().flatten() {
+            let config = config.clone();
+            thread::spawn(move || {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                let conn = rustls::ServerConnection::new(config).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, s);
+                let mut buf = [0u8; 4096];
+                if tls.read(&mut buf).is_ok() {
+                    let body = b"<html><body>ok</body></html>";
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = tls.write_all(head.as_bytes());
+                    let _ = tls.write_all(body);
+                    let _ = tls.flush();
+                }
+            });
+        }
+    });
+    port
 }
 
 fn serve(mut s: TcpStream, routes: &Site, log: &Mutex<Vec<(String, String, String, String)>>) {
@@ -248,6 +312,16 @@ fn serve(mut s: TcpStream, routes: &Site, log: &Mutex<Vec<(String, String, Strin
         .get(&target)
         .or_else(|| routes.get(path))
         .unwrap_or(&fallback);
+    let route = if let Some((idx, list)) = &route.seq {
+        if list.is_empty() {
+            route
+        } else {
+            let i = idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            &list[i.min(list.len() - 1)]
+        }
+    } else {
+        route
+    };
     let route = route
         .by_ua
         .iter()
@@ -448,6 +522,7 @@ pub fn crawl(seeds: &[String], list_mode: bool, cfg: Config) -> Crawl {
         {
             Event::Page(p) => c.pages.push(*p),
             Event::Site(s) => c.site = *s,
+            Event::DnsInfo(info) => c.dns_info = info,
             Event::Finished => break,
             // Shown by the test runner only when a test fails.
             Event::Log(l) => eprintln!("[crawl log] {l}"),

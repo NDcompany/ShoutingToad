@@ -503,11 +503,16 @@ fn vendor(headers: &[(String, String)]) -> &'static str {
 
 /// A bot challenge or captcha page. Body markers only count on error statuses or near-empty
 /// pages: Cloudflare injects its challenge-platform script into ordinary pages too.
-fn challenge(f: &Fetched, words: usize) -> Option<String> {
-    if let Some(v) = header(&f.headers, "cf-mitigated") {
+pub(crate) fn challenge(
+    status: u16,
+    headers: &[(String, String)],
+    body: &str,
+    words: usize,
+) -> Option<String> {
+    if let Some(v) = header(headers, "cf-mitigated") {
         return Some(format!("Cloudflare challenge (cf-mitigated: {})", v.trim()));
     }
-    if let Some(v) = header(&f.headers, "x-vercel-mitigated") {
+    if let Some(v) = header(headers, "x-vercel-mitigated") {
         return Some(format!(
             "Vercel challenge (x-vercel-mitigated: {})",
             v.trim()
@@ -516,11 +521,10 @@ fn challenge(f: &Fetched, words: usize) -> Option<String> {
     // A 200 page counts only when it is nearly empty and carries a marker that appears on
     // challenge pages alone: Cloudflare injects its challenge-platform script and Turnstile, and
     // sites embed reCAPTCHA/hCaptcha in forms, on ordinary pages too.
-    if f.status < 400 && words >= 150 {
+    if status < 400 && words >= 150 {
         return None;
     }
-    let b = f.body.as_str();
-    let markers: [(&str, &str, bool); 9] = [
+    let markers: [(&str, &str, bool); 10] = [
         ("cf_chl_opt", "Cloudflare challenge", true),
         ("captcha-delivery.com", "DataDome captcha", true),
         ("_Incapsula_Resource", "Imperva challenge", true),
@@ -530,11 +534,28 @@ fn challenge(f: &Fetched, words: usize) -> Option<String> {
         ("/cdn-cgi/challenge-platform", "Cloudflare challenge", false),
         ("g-recaptcha", "reCAPTCHA", false),
         ("h-captcha", "hCaptcha", false),
+        ("Verifying your connection", "Shopify bot check", false),
     ];
     markers
         .iter()
-        .find(|(m, _, only_challenges)| (f.status >= 400 || *only_challenges) && b.contains(m))
+        .find(|(m, _, only_challenges)| (status >= 400 || *only_challenges) && body.contains(m))
         .map(|(_, what, _)| what.to_string())
+}
+
+/// A refusal meant for crawlers, not visitors: LinkedIn's 999, an AWS WAF challenge (which can be a
+/// 202) and Akamai's "Access Denied" page.
+pub(crate) fn crawler_refusal(
+    status: u16,
+    headers: &[(String, String)],
+    body: &str,
+) -> Option<String> {
+    if status == 999 {
+        return Some("status 999, sent to crawlers".into());
+    }
+    if let Some(v) = header(headers, "x-amzn-waf-action") {
+        return Some(format!("AWS WAF ({})", v.trim()));
+    }
+    (status == 403 && body.contains("errors.edgesuite.net")).then(|| "Akamai access denied".into())
 }
 
 /// `directives` (a robots meta content or one X-Robots-Tag value) carries noindex/none for
@@ -585,7 +606,7 @@ fn inspect(url: &str, f: &Fetched, token: Option<&str>) -> (usize, Option<String
     let words = h.word_count;
     (
         words,
-        challenge(f, words),
+        challenge(f.status, &f.headers, &f.body, words),
         response_noindex(&h, &f.headers, token),
     )
 }

@@ -665,7 +665,7 @@ pub fn write_all(dir: &Path, maps: &[Mapping]) -> Result<(), String> {
 // ------------------------------------------------------------------ validation
 
 /// Parse CSV text (quoted fields, `""` escapes; one record per line).
-fn csv_records(text: &str) -> Vec<Vec<String>> {
+pub(crate) fn csv_records(text: &str) -> Vec<Vec<String>> {
     text.lines()
         .map(|line| {
             let (mut cells, mut cur, mut quoted) = (Vec::new(), String::new(), false);
@@ -721,6 +721,7 @@ pub struct Validation {
     /// Status of the old URL (0: no response or not crawled).
     pub status: u16,
     pub hops: usize,
+    pub meta_refresh_hops: usize,
     pub final_url: String,
     pub final_status: Option<u16>,
     /// Empty when the redirect is right.
@@ -734,6 +735,18 @@ fn same_url(a: &str, b: &str) -> bool {
             .unwrap_or_else(|_| s.to_string())
     };
     n(a) == n(b)
+}
+
+fn with_fragment(url: &str, fragment: Option<&str>) -> String {
+    let Some(frag) = fragment else {
+        return url.to_string();
+    };
+    Url::parse(url)
+        .map(|mut u| {
+            u.set_fragment(Some(frag));
+            u.to_string()
+        })
+        .unwrap_or_else(|_| url.to_string())
 }
 
 /// Check that every old URL answers with one permanent redirect straight to its mapped,
@@ -751,6 +764,7 @@ pub fn validate(map: &[(String, String)], crawl: &Crawl) -> Vec<Validation> {
                 expected: expected.clone(),
                 status: 0,
                 hops: 0,
+                meta_refresh_hops: 0,
                 final_url: String::new(),
                 final_status: None,
                 problems: Vec::new(),
@@ -763,26 +777,54 @@ pub fn validate(map: &[(String, String)], crawl: &Crawl) -> Vec<Validation> {
             let mut cur = first;
             let mut seen = FxSet::default();
             let mut temporary = false;
+            let mut last_fragment: Option<String> = None;
             loop {
                 if !seen.insert(cur.url.as_str()) {
                     v.problems.push("redirect loop".into());
                     break;
                 }
-                if !cur.is_redirect() {
-                    v.final_url = cur.url.clone();
-                    v.final_status = Some(cur.status);
-                    break;
+                if cur.is_redirect() {
+                    temporary |= !matches!(cur.status, 301 | 308);
+                    v.hops += 1;
+                    last_fragment = cur
+                        .header("location")
+                        .and_then(|loc| Url::parse(&cur.url).ok()?.join(loc.trim()).ok())
+                        .and_then(|u| u.fragment().map(str::to_owned));
+                    match cur.redirect_to.as_deref().and_then(lookup) {
+                        Some(next) if v.hops <= 20 => cur = next,
+                        _ => {
+                            v.final_url = with_fragment(
+                                cur.redirect_to.as_deref().unwrap_or(""),
+                                last_fragment.as_deref(),
+                            );
+                            v.problems.push("redirect target not crawled".into());
+                            break;
+                        }
+                    }
+                    continue;
                 }
-                temporary |= !matches!(cur.status, 301 | 308);
-                v.hops += 1;
-                match cur.redirect_to.as_deref().and_then(lookup) {
-                    Some(next) if v.hops <= 20 => cur = next,
-                    _ => {
-                        v.final_url = cur.redirect_to.clone().unwrap_or_default();
+                if let Some(to) = audit::meta_refresh_parts(cur)
+                    .and_then(|(d, _)| d.filter(|d| (0.0..=1.0).contains(d)))
+                    .and_then(|_| audit::meta_redirect(cur))
+                {
+                    let mut no_frag = to.clone();
+                    no_frag.set_fragment(None);
+                    if let Some(next) = lookup(no_frag.as_str()) {
+                        v.hops += 1;
+                        v.meta_refresh_hops += 1;
+                        last_fragment = to.fragment().map(str::to_owned);
+                        if v.hops <= 20 {
+                            cur = next;
+                            continue;
+                        }
+                        v.final_url = with_fragment(to.as_str(), last_fragment.as_deref());
                         v.problems.push("redirect target not crawled".into());
                         break;
                     }
                 }
+                v.final_url = with_fragment(&cur.url, last_fragment.as_deref());
+                v.final_status = Some(cur.status);
+                break;
             }
             let p = &mut v.problems;
             if first.blocked_by_robots {
@@ -811,7 +853,21 @@ pub fn validate(map: &[(String, String)], crawl: &Crawl) -> Vec<Validation> {
             if v.hops > 1 {
                 p.push(format!("redirect chain ({} hops)", v.hops));
             }
-            if v.hops > 0 && !v.final_url.is_empty() && !same_url(&v.final_url, expected) {
+            let expected_has_fragment = Url::parse(expected)
+                .ok()
+                .is_some_and(|u| u.fragment().is_some());
+            let matches_expected = if expected_has_fragment {
+                same_url(&v.final_url, expected)
+            } else {
+                let without_frag = Url::parse(&v.final_url)
+                    .map(|mut u| {
+                        u.set_fragment(None);
+                        u.to_string()
+                    })
+                    .unwrap_or_else(|_| v.final_url.clone());
+                same_url(&without_frag, expected)
+            };
+            if v.hops > 0 && !v.final_url.is_empty() && !matches_expected {
                 p.push("redirects to a different URL than mapped".into());
             }
             match v.final_status {
@@ -832,6 +888,7 @@ pub fn validation_csv(rows: &[Validation]) -> String {
         "Final URL",
         "Final Status",
         "Result",
+        "Meta Refresh Hops",
     ]);
     for v in rows {
         out.push_str(&csv_row(&[
@@ -846,6 +903,7 @@ pub fn validation_csv(rows: &[Validation]) -> String {
             } else {
                 v.problems.join("; ")
             },
+            &v.meta_refresh_hops.to_string(),
         ]));
     }
     out
@@ -972,6 +1030,8 @@ fn takes_value(opt: &str) -> bool {
             | "--threads"
             | "--delay"
             | "--timeout"
+            | "--dns"
+            | "--doh"
             | "--user-agent"
             | "--include"
             | "--exclude"
@@ -986,6 +1046,21 @@ fn takes_value(opt: &str) -> bool {
             | "--crux-key"
             | "--crux-max-urls"
             | "--rules"
+            | "--search"
+            | "--extract"
+            | "--extract-max"
+            | "--save-html"
+            | "--save-html-max-kb"
+            | "--max-retry-after"
+            | "--max-local-errors"
+            | "--format"
+            | "--exports"
+            | "--per-site-pages"
+            | "--page-match"
+            | "--fingerprints"
+            | "--from-store"
+            | "--wayback"
+            | "--warc"
     )
 }
 

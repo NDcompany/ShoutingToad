@@ -39,6 +39,9 @@
 - **Reports and exports.** A self-contained HTML audit report you can print to PDF, plus CSV exports of every URL, issue, inlink, outlink, image and redirect chain.
 - **Save and reopen crawls** as `.shoutingtoad` files.
 - **Crawl comparison.** Compare any two crawls: new, fixed and persisting findings per check, added and removed URLs, and changed status, indexability, titles, descriptions, H1s, canonicals, meta robots and word counts, with the health score change.
+- **Archived pages.** Lists, downloads and audits Wayback Machine captures, and audits WARC files and Common Crawl records, with the same checks as a live crawl.
+- **Built for long runs.** Waits out rate limits per host, retries at the end, resumes after a stop, and can write one JSON object per URL while it runs.
+- **Site data.** Technology detection, parsed JSON-LD, every host's robots.txt and TLS certificate, DNS records and published business contacts, as CSV.
 - **Site migrations.** Proposes a redirect for every old URL (same path, then title or H1, similar content, similar URL words) with a confidence score, lets you correct it, and exports the map plus ready-to-paste Apache, Nginx, Netlify and Cloudflare rules. Then checks the live redirects for 302s, chains, 404s and wrong targets.
 - **Headless CLI** for scripts and CI pipelines, with exit codes for quality gates.
 - **Optional JavaScript rendering.** Renders pages with the Chrome, Chromium or Edge already on your computer (nothing is downloaded) and shows **raw vs rendered** side by side: what browsers and Google see against what crawlers that don't run JavaScript, such as most AI crawlers, see. Flags content, links, titles, canonicals and robots tags that only exist after JavaScript, JavaScript errors and render timeouts, and follows links that only appear after rendering.
@@ -83,12 +86,19 @@ shouting-toad checks            # every check as CSV
 shouting-toad compare before.shoutingtoad after.shoutingtoad --out comparison
 shouting-toad migrate old-site.shoutingtoad new-site.shoutingtoad --out migration
 shouting-toad validate-redirects migration/redirect_map.csv --out redirect-check
-shouting-toad --help
+shouting-toad reextract saved-html --extract "<h1>(.*?)</h1>" --out h1.csv
+shouting-toad wayback history https://example.com
+shouting-toad list urls.txt --wayback 2020 --out archived
+shouting-toad scan https://example.com --json
+shouting-toad sample report/crawl.shoutingtoad --where "Status Code=404" --recheck
+shouting-toad --help            # or --help after any command
 ```
 
-Each run writes `report.html`, `issues.csv`, `issue_urls.csv`, `internal.csv`, `inlinks.csv`, `outlinks.csv`, `images.csv`, `redirects.csv`, `ai_bots.csv`, `accessibility.html`, `accessibility.csv` and `crawl.shoutingtoad` (which opens in the app).
+Each run writes `report.html`, `issues.csv`, `issue_urls.csv`, `internal.csv`, `inlinks.csv`, `outlinks.csv`, `images.csv`, `redirects.csv`, `ai_bots.csv`, `robots.csv`, `hosts.csv`, `tech.csv`, `schema.csv`, `accessibility.html`, `accessibility.csv`, `run.json` and `crawl.shoutingtoad` (which opens in the app). `--exports` picks the ones you want, and `--format ndjson` writes [one JSON object per URL](docs/ndjson.md) instead. What changed in each version is in the [changelog](CHANGELOG.md).
 
 Add `--render` to render pages with your installed Chrome or Edge (`--chrome <path>` to pick one, `--render-tabs <n>` for parallel tabs), and `--crux-key <key>` (or the `CRUX_API_KEY` environment variable) for Core Web Vitals field data.
+
+`--search <regex>` counts matches in each page's HTML and `--extract <regex>` keeps them (up to 50 a page) in `internal.csv`. `--save-html <dir>` keeps every fetched HTML page, gzip-compressed, with an `index.csv` (`--save-html-max-kb` caps the page size, default 5120); `shouting-toad reextract <dir> --extract <regex> [--search <regex>] --out results.csv` then re-runs extraction over the kept pages offline, without crawling again.
 
 Use `--fail-on high|medium|low` to exit with code 2 when the site has Issues at that priority or above, or `--fail-on-check <id>` to fail on specific checks. This makes ShoutingToad an SEO quality gate for deployments. **Reports → CI workflow** in the app generates a ready-made GitHub Actions workflow; the core of it is:
 

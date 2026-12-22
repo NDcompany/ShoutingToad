@@ -1,0 +1,23 @@
+{
+  "upload_type": "software",
+  "title": "ShoutingToad SEO Spider",
+  "description": "The ShoutingToad SEO Spider is a website crawler that audits your site for over 300 SEO issues to help improve both SEO, and UX and more.",
+  "creators": [
+    { "name": "N&D Co." },
+    { "name": "Saha, Nakshatra Ranjan" }
+  ],
+  "license": "AGPL-3.0-or-later",
+  "keywords": ["seo", "crawler", "spider", "audit", "technical-seo"],
+  "related_identifiers": [
+    {
+      "identifier": "https://github.com/NDcompany/ShoutingToad",
+      "relation": "isSupplementTo",
+      "scheme": "url"
+    },
+    {
+      "identifier": "https://ndcompany.in/open-source/shoutingtoad",
+      "relation": "isDocumentedBy",
+      "scheme": "url"
+    }
+  ]
+}
