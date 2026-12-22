@@ -21,7 +21,7 @@ jobs:
         include:
           - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
           - { os: windows-latest, target: x86_64-pc-windows-msvc }
-          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-15-intel, target: aarch64-apple-darwin }
           - { os: macos-15-intel, target: x86_64-apple-darwin }
     steps:
       - uses: actions/checkout@v5
@@ -38,6 +38,8 @@ jobs:
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Smoke test
+        # The Apple Silicon file can't run on the Intel runner; see smoke-apple-silicon.
+        if: matrix.target != 'aarch64-apple-darwin'
         shell: bash
         run: |
           bin=target/${{ matrix.target }}/release/shouting-toad
@@ -104,6 +106,20 @@ jobs:
             *.tar.gz
             *.zip
             *.exe
+
+  # Not needed by `release`: GitHub often has no Apple Silicon runner free for us.
+  smoke-apple-silicon:
+    needs: build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: aarch64-apple-darwin
+      - run: |
+          tar -xzf shouting-toad-aarch64-apple-darwin.tar.gz
+          ./shouting-toad --version
+          ./shouting-toad crawl https://example.com --max-urls 5 --out smoke --quiet
+          test -s smoke/report.html && test -s smoke/issues.csv
 
   release:
     needs: build
