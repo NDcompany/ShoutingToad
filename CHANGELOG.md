@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- URLs that failed because of the computer running the crawl (its network or DNS) no longer count as broken links or "Connection Failed" issues. They have their own check, "Failed on Our Side, Not Checked", and their status says so and names the address tried.
+
 ## 1.1.1
 
 An update for crawls that run for a long time, over many sites, or over pages that are no longer live.

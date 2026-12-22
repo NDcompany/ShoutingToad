@@ -155,9 +155,17 @@ impl FetchBackend for LiveBackend {
             .header("Accept", req.accept)
             .header("Accept-Encoding", "gzip, deflate, br")
             .send()
-            .map_err(|e| FetchError {
-                class: classify(&e),
-                msg: describe_error(e),
+            .map_err(|e| {
+                let class = classify(&e);
+                let addr = class.is_local().then(|| address_tried(&e)).flatten();
+                let mut msg = describe_error(e);
+                if class.is_local() {
+                    msg = format!("Not checked, failed on our side: {msg}");
+                }
+                if let Some(a) = addr {
+                    msg.push_str(&format!(" (address {a})"));
+                }
+                FetchError { msg, class }
             })?;
         let status = resp.status();
         let host = host_key(req.url);
@@ -418,6 +426,15 @@ pub(crate) fn decompress(encoding: &str, raw: Vec<u8>, limit: usize) -> Vec<u8> 
     } else {
         raw
     }
+}
+
+/// The IP address a failed connection went to.
+// ponytail: hyper-util's ConnectError only shows it in its Debug text, so this reads that; without
+// it the message just lacks the address.
+fn address_tried(e: &reqwest::Error) -> Option<std::net::SocketAddr> {
+    let text = format!("{e:?}");
+    let rest = text.split("ConnectError(").nth(1)?;
+    rest.split(", ").nth(1)?.trim_end_matches(')').parse().ok()
 }
 
 pub(crate) fn describe_error(e: reqwest::Error) -> String {

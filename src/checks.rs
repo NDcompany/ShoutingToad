@@ -154,6 +154,8 @@ fn no_response(p: &Page) -> bool {
         && !p.blocked_by_robots
         && p.error.is_some()
         && p.error_class != Some(crate::net::ErrorClass::RateLimited)
+        // Our own network or DNS failed, so nothing is known about the URL.
+        && !p.error_class.is_some_and(|c| c.is_local())
 }
 
 /// Error response or no response. 429 is rate limiting of this crawl, not a broken URL
@@ -627,6 +629,10 @@ fn response_codes(v: &mut Vec<Check>) {
         "A bot protection service (for example a Cloudflare challenge or Shopify's \"Verifying your connection\" page) answered instead of the page. Visitors usually get through; crawlers do not. ShoutingToad never tries to get past it, so these URLs were not checked.",
         "Ask the site owner to allow the ShoutingToad user agent, or for a Shopify store use the Shopify Admin API with the owner's consent.",
         |p, _| p.error_class == Some(crate::net::ErrorClass::BotCheck));
+    add!(v, "response.local_failure_not_checked", CAT, Warning, Medium, "Failed on Our Side, Not Checked",
+        "The computer running the crawl could not send the request or look up the host name, even after a second try at the end. These URLs were not checked; they are not reported as broken.",
+        "Check the internet connection and DNS of the computer running ShoutingToad, then crawl again. If only one host keeps failing, its own name servers may be at fault.",
+        |p, _| real(p) && p.error_class.is_some_and(|c| c.is_local()));
 
     let errors: [(&str, &str, &str); 4] = [
         ("timeout", "Timeout", "The server did not respond within the timeout."),
