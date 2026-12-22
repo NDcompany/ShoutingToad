@@ -133,6 +133,10 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: List of dependencies (SBOM), from GitHub's dependency graph
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api "repos/$GITHUB_REPOSITORY/dependency-graph/sbom" --jq .sbom > dist/shouting-toad.spdx.json
       - name: Checksums
         run: cd dist && sha256sum * > SHA256SUMS.txt
       - uses: actions/attest-build-provenance@v4
