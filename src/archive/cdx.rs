@@ -563,7 +563,7 @@ fn parse_cdx_json(raw: &[u8]) -> Result<ParsedPage, ArchiveError> {
         let mimetype = cell_string(row, idx_mime)?;
         let status = cell_status(row, idx_status)?;
         let digest = cell_string(row, idx_digest)?;
-        let length = cell_length(row, idx_length)?;
+        let length = cell_number(row, idx_length)?;
         rows.push(Capture {
             urlkey,
             timestamp,
@@ -592,52 +592,19 @@ fn cell_string(row: &[Value], idx: usize) -> Result<String, ArchiveError> {
 }
 
 fn cell_status(row: &[Value], idx: usize) -> Result<Option<u16>, ArchiveError> {
-    let v = row
-        .get(idx)
-        .ok_or_else(|| ArchiveError::Parse("CDX row has too few columns".into()))?;
-    match v {
-        Value::String(s) => {
-            let t = s.trim();
-            if t.is_empty() || t == "-" {
-                Ok(None)
-            } else {
-                t.parse::<u16>()
-                    .map(Some)
-                    .map_err(|_| ArchiveError::Parse(format!("invalid statuscode '{s}'")))
-            }
-        }
-        Value::Number(n) => n
-            .as_u64()
-            .and_then(|x| u16::try_from(x).ok())
-            .map(Some)
-            .ok_or_else(|| ArchiveError::Parse("invalid numeric statuscode".into())),
-        Value::Null => Ok(None),
-        _ => Err(ArchiveError::Parse("invalid statuscode cell".into())),
-    }
+    Ok(cell_number(row, idx)?.and_then(|n| u16::try_from(n).ok()))
 }
 
-fn cell_length(row: &[Value], idx: usize) -> Result<Option<u64>, ArchiveError> {
+/// A number the index may not know. The live index has "-" and even negative
+/// lengths; those count as unknown, because one odd row must not end a run.
+fn cell_number(row: &[Value], idx: usize) -> Result<Option<u64>, ArchiveError> {
     let v = row
         .get(idx)
         .ok_or_else(|| ArchiveError::Parse("CDX row has too few columns".into()))?;
-    match v {
-        Value::String(s) => {
-            let t = s.trim();
-            if t.is_empty() || t == "-" {
-                Ok(None)
-            } else {
-                t.parse::<u64>()
-                    .map(Some)
-                    .map_err(|_| ArchiveError::Parse(format!("invalid length '{s}'")))
-            }
-        }
-        Value::Number(n) => n
-            .as_u64()
-            .map(Some)
-            .ok_or_else(|| ArchiveError::Parse("invalid numeric length".into())),
-        Value::Null => Ok(None),
-        _ => Err(ArchiveError::Parse("invalid length cell".into())),
-    }
+    Ok(match v {
+        Value::String(s) => s.trim().parse().ok(),
+        other => other.as_u64(),
+    })
 }
 
 /// Drop any row whose `urlkey` and `digest` equal the previous kept row for that `urlkey`.
@@ -796,6 +763,20 @@ mod tests {
             digest: digest.to_string(),
             length: Some(100),
         }
+    }
+
+    #[test]
+    fn odd_numbers_in_a_row_are_unknown_not_fatal() {
+        let row = serde_json::json!(["-6894082910", "-", "", null, 512, "200", "99999"]);
+        let row = row.as_array().unwrap();
+        for idx in 0..4 {
+            assert_eq!(cell_number(row, idx).unwrap(), None);
+            assert_eq!(cell_status(row, idx).unwrap(), None);
+        }
+        assert_eq!(cell_number(row, 4).unwrap(), Some(512));
+        assert_eq!(cell_status(row, 5).unwrap(), Some(200));
+        assert_eq!(cell_status(row, 6).unwrap(), None);
+        assert!(cell_number(row, 7).is_err());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.1.0
+## 1.1.1
 
 An update for crawls that run for a long time, over many sites, or over pages that are no longer live.
 

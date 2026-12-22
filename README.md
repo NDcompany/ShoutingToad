@@ -61,6 +61,17 @@ Download the latest build for your system from the **[Releases page](https://git
 | macOS (Intel) | `ShoutingToad-x86_64-apple-darwin.app.zip` | As above. |
 | Linux (x86-64) | `shouting-toad-x86_64-unknown-linux-gnu.tar.gz` | Extract, then run `./install_linux.sh`. Run it as root to install for all users. |
 
+With Homebrew or Scoop:
+
+```bash
+brew install oceanofanything/tap/shouting-toad        # macOS and Linux
+```
+
+```powershell
+scoop bucket add ndco https://github.com/OCEANOFANYTHING/homebrew-tap   # Windows
+scoop install ndco/shouting-toad
+```
+
 On Linux you can also install straight from GitHub:
 
 ```bash
