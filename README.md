@@ -26,7 +26,7 @@
 ## Features
 
 - **Fast, polite crawler.** Multi-threaded, with a configurable request delay. Respects robots.txt by default (one checkbox, or `--ignore-robots`, turns that off for sites you own), reads XML, RSS, Atom and text sitemaps, handles gzip and Brotli, and follows redirects, canonicals, hreflang and pagination links.
-- **474 checks across 30 categories.** Each finding comes with its type (Issue, Warning or Opportunity), a priority, what it means and how to fix it.
+- **476 checks across 30 categories.** Each finding comes with its type (Issue, Warning or Opportunity), a priority, what it means and how to fix it.
 - **AI search readiness.** Checks what AI crawlers can really fetch, not just what robots.txt says: the start page and the most-linked pages are requested with the published user agents of 18 AI crawlers (search, user-triggered and training bots from OpenAI, Anthropic, Perplexity, Google, Apple, Meta, Common Crawl and others) and compared with a normal request, so firewall and CDN blocks, bot challenges, thinner content and bot-specific noindex show up. It also flags content AI crawlers cannot see without JavaScript and scores how quotable each section of a page is.
 - **Site-wide analysis.** Finds duplicate and near-duplicate content, orphan pages, redirect chains and loops, broken internal and external links, hreflang return links, canonical chains, crawl depth and sitemap problems.
 - **Health score and overview dashboard.** See what matters first, then click any issue to list every affected URL.
@@ -173,7 +173,7 @@ In the app: **Configuration → Rule packs…**. Starter packs for Shopify, Word
 
 | Category | Checks | Examples |
 | --- | ---: | --- |
-| Response Codes | 56 | 4xx and 5xx errors by code, timeouts, TLS errors, URLs blocked by robots.txt |
+| Response Codes | 58 | 4xx and 5xx errors by code, timeouts, TLS errors, rate limits, bot checks, URLs blocked by robots.txt |
 | Redirects | 13 | Chains, loops, redirects to errors, HTTPS→HTTP, meta refresh, JavaScript redirects |
 | Security | 25 | HTTP pages, mixed content, HSTS, CSP, cookie flags, unsafe cross-origin links |
 | URL | 19 | Uppercase, parameters, session IDs, tracking parameters, duplicates via case or trailing slash |
