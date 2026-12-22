@@ -103,8 +103,8 @@ when = { h1_count = 0 }
 
 [[rule]]
 id = "response-ms"
-name = "Slower than 400 ms"
-when = { response_ms = '> 400' }
+name = "Slower than 2 s"
+when = { response_ms = '> 2000' }
 
 [[rule]]
 id = "size"

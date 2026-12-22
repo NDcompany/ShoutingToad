@@ -132,7 +132,7 @@ fn site(b: &str) -> Site {
         good("/nodesc").drop("<meta name=\"description\"").route(),
     );
     add("/noh1", good("/noh1").drop("<h1").route());
-    add("/slow", good("/slow").route().delay(600));
+    add("/slow", good("/slow").route().delay(2500));
     add(
         "/big",
         good("/big")
