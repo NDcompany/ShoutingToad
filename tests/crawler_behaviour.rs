@@ -611,6 +611,12 @@ fn local_failure_is_retried_once() {
     let p = matches[0];
     assert_eq!(p.retries, 1);
     assert_eq!(p.first_error_class, Some(ErrorClass::LocalIo));
+    let error = p.error.as_deref().unwrap_or("");
+    assert!(
+        error.starts_with("Not checked, failed on our side: ")
+            && error.ends_with("(address 127.0.0.1:0)"),
+        "{error}"
+    );
     assert!(
         elapsed >= std::time::Duration::from_secs(10),
         "retry pass should wait 10s for local errors, took {elapsed:?}"

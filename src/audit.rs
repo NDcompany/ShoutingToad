@@ -621,6 +621,51 @@ mod tests {
     }
 
     #[test]
+    fn failures_on_our_side_are_not_broken_links() {
+        use crate::net::ErrorClass;
+        let link = |url: &str| crate::model::Link {
+            url: url.into(),
+            ..Default::default()
+        };
+        let target = |id, url: &str, class| Page {
+            id,
+            url: url.into(),
+            source: Some(Source::Link),
+            error: Some("Connection failed: Invalid argument (os error 22)".into()),
+            error_class: Some(class),
+            ..Default::default()
+        };
+        let audit = |class| {
+            let home = Page {
+                id: 1,
+                url: "https://e.com/".into(),
+                source: Some(Source::Seed),
+                is_internal: true,
+                status: 200,
+                html: Some(Box::new(HtmlData {
+                    links: vec![link("https://other.com/x")],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            let crawl = Crawl {
+                pages: vec![home, target(2, "https://other.com/x", class)],
+                ..Default::default()
+            };
+            let a = run(&crawl);
+            [
+                "links.external_broken",
+                "response.external_no_response_connect",
+                "response.local_failure_not_checked",
+            ]
+            .map(|id| !a.hits[crate::checks::find(id).unwrap()].is_empty())
+        };
+        assert_eq!(audit(ErrorClass::LocalIo), [false, false, true]);
+        assert_eq!(audit(ErrorClass::DnsTemporary), [false, false, true]);
+        assert_eq!(audit(ErrorClass::ConnectRefused), [true, true, false]);
+    }
+
+    #[test]
     fn meta_refresh_to_another_url_is_a_redirect() {
         let page = |refresh: &str| Page {
             url: "https://e.com/docs".into(),
