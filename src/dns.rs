@@ -1,13 +1,12 @@
 //! Per-run caching DNS resolver with system, custom UDP/TCP and DoH backends.
 
 use hickory_resolver::config::{
-    LookupIpStrategy, NameServerConfig, NameServerConfigGroup, ResolveHosts, ResolverConfig,
+    ConnectionConfig, LookupIpStrategy, NameServerConfig, ResolveHosts, ResolverConfig,
     ResolverOpts,
 };
-use hickory_resolver::name_server::TokioConnectionProvider;
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::net::{DnsError as WireError, NetError};
 use hickory_resolver::proto::op::ResponseCode;
-use hickory_resolver::proto::xfer::Protocol;
-use hickory_resolver::proto::ProtoErrorKind;
 use hickory_resolver::{Hosts, TokioResolver};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::Serialize;
@@ -115,7 +114,7 @@ impl CachingResolver {
         let has_doh = !doh.is_empty();
         let backend = if has_servers || has_doh {
             let group = build_name_server_group(cfg)?;
-            Backend::Hickory(Box::new(build_hickory(group, timeout, attempts)))
+            Backend::Hickory(Box::new(build_hickory(group, timeout, attempts)?))
         } else {
             Backend::System
         };
@@ -183,15 +182,11 @@ impl Inner {
                     }
                 }
                 Err(e) => {
-                    let is_nx = e.proto().is_some_and(|p| {
-                        matches!(
-                            &*p.kind,
-                            ProtoErrorKind::NoRecordsFound {
-                                response_code: ResponseCode::NXDomain | ResponseCode::NoError,
-                                ..
-                            }
-                        )
-                    });
+                    let is_nx = matches!(
+                        &e,
+                        NetError::Dns(WireError::NoRecordsFound(n))
+                            if matches!(n.response_code, ResponseCode::NXDomain | ResponseCode::NoError)
+                    );
                     let kind = if is_nx {
                         DnsErrorKind::Nxdomain
                     } else {
@@ -263,10 +258,10 @@ impl Resolve for CachingResolver {
 }
 
 fn build_hickory(
-    group: NameServerConfigGroup,
+    group: Vec<NameServerConfig>,
     timeout: Duration,
     attempts: usize,
-) -> TokioResolver {
+) -> Result<TokioResolver, String> {
     let config = ResolverConfig::from_parts(None, Vec::new(), group);
     let mut opts = ResolverOpts::default();
     opts.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
@@ -279,15 +274,24 @@ fn build_hickory(
     let mut hosts = Hosts::default();
     let _ = hosts.read_hosts_conf("127.0.0.1 localhost\n::1 localhost\n".as_bytes());
 
-    let mut resolver =
-        TokioResolver::builder_with_config(config, TokioConnectionProvider::default())
-            .with_options(opts)
-            .build();
+    let mut resolver = TokioResolver::builder_with_config(config, TokioRuntimeProvider::default())
+        .with_options(opts)
+        .build()
+        .map_err(|e| format!("could not set up the DNS resolver: {e}"))?;
     resolver.set_hosts(Arc::new(hosts));
-    resolver
+    Ok(resolver)
 }
 
-pub(crate) fn build_name_server_group(cfg: &DnsConfig) -> Result<NameServerConfigGroup, String> {
+/// One name server reached over UDP, then TCP, on the port given.
+pub(crate) fn udp_and_tcp(addr: SocketAddr) -> NameServerConfig {
+    let mut connections = vec![ConnectionConfig::udp(), ConnectionConfig::tcp()];
+    for c in &mut connections {
+        c.port = addr.port();
+    }
+    NameServerConfig::new(addr.ip(), true, connections)
+}
+
+pub(crate) fn build_name_server_group(cfg: &DnsConfig) -> Result<Vec<NameServerConfig>, String> {
     let doh = cfg.doh.trim();
     let has_servers = !cfg.servers.is_empty();
     let has_doh = !doh.is_empty();
@@ -295,16 +299,11 @@ pub(crate) fn build_name_server_group(cfg: &DnsConfig) -> Result<NameServerConfi
         return Err("--dns and --doh cannot be used together".into());
     }
     if has_servers {
-        let mut group = NameServerConfigGroup::with_capacity(cfg.servers.len() * 2);
-        for raw in &cfg.servers {
-            let addr = parse_server_addr(raw)?;
-            for protocol in [Protocol::Udp, Protocol::Tcp] {
-                let mut ns = NameServerConfig::new(addr, protocol);
-                ns.trust_negative_responses = true;
-                group.push(ns);
-            }
-        }
-        return Ok(group);
+        return cfg
+            .servers
+            .iter()
+            .map(|raw| parse_server_addr(raw).map(udp_and_tcp))
+            .collect();
     }
     if has_doh {
         validate_doh_url(doh)?;
@@ -331,17 +330,14 @@ pub(crate) fn build_name_server_group(cfg: &DnsConfig) -> Result<NameServerConfi
         } else {
             path.to_string()
         };
-        let mut group = NameServerConfigGroup::with_capacity(addrs.len());
-        for addr in addrs {
-            let mut ns = NameServerConfig::new(addr, Protocol::Https);
-            ns.tls_dns_name = Some(host.to_string());
-            ns.http_endpoint = Some(endpoint.clone());
-            ns.trust_negative_responses = true;
-            group.push(ns);
-        }
-        return Ok(group);
+        let mut https = ConnectionConfig::https(host.into(), Some(endpoint.into()));
+        https.port = port;
+        return Ok(addrs
+            .into_iter()
+            .map(|a| NameServerConfig::new(a.ip(), true, vec![https.clone()]))
+            .collect());
     }
-    Ok(NameServerConfigGroup::new())
+    Ok(Vec::new())
 }
 
 fn parse_server_addr(raw: &str) -> Result<SocketAddr, String> {
