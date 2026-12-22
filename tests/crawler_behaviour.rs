@@ -782,6 +782,138 @@ fn captcha_on_a_404_is_still_broken() {
     assert_eq!(p.error_class, Some(ErrorClass::Http));
 }
 
+#[test]
+fn refusals_sent_to_crawlers_are_not_broken_links() {
+    use shouting_toad::net::ErrorClass;
+
+    let srv = Server::start(|b, e, _| {
+        let links: Vec<String> = ["/li", "/waf", "/ak", "/plain"]
+            .iter()
+            .map(|p| format!("{e}{p}"))
+            .collect();
+        let refs: Vec<&str> = links.iter().map(String::as_str).collect();
+        site(
+            b,
+            &[("/", linking(b, "/", &refs))],
+            vec![
+                ("/li", Route::new(999, "text/html", "")),
+                (
+                    "/waf",
+                    Route::new(202, "text/html", "").header("x-amzn-waf-action", "challenge"),
+                ),
+                (
+                    "/ak",
+                    Route::new(
+                        403,
+                        "text/html",
+                        "<h1>Access Denied</h1> https://errors.edgesuite.net/18.2f",
+                    ),
+                ),
+                ("/plain", Route::new(403, "text/html", "<h1>Forbidden</h1>")),
+            ],
+        )
+    });
+    let cfg = Config {
+        delay_ms: 0,
+        crawl_sitemaps: false,
+        ai_bots: false,
+        ..config()
+    };
+    let c = crawl(&[srv.url("/")], false, cfg);
+    let class = |path: &str| {
+        let u = format!("{}{path}", srv.ext);
+        c.pages
+            .iter()
+            .find(|p| p.url == u)
+            .unwrap_or_else(|| panic!("{path} checked"))
+            .error_class
+    };
+    for p in ["/li", "/waf", "/ak"] {
+        assert_eq!(class(p), Some(ErrorClass::BotCheck), "{p}");
+    }
+    assert_eq!(class("/plain"), Some(ErrorClass::Http));
+    let audit = shouting_toad::audit::run(&c);
+    let hits = |id: &str| audit.hits[shouting_toad::checks::find(id).unwrap()].len();
+    assert_eq!(hits("response.bot_check"), 3);
+    assert_eq!(hits("response.external_other_5xx"), 0, "999 is not a 5xx");
+    assert_eq!(hits("response.external_403"), 1, "only the plain 403");
+}
+
+#[test]
+fn external_host_that_never_answers_is_given_up() {
+    let srv = Server::start(|b, e, _| {
+        let links: Vec<String> = (0..12).map(|i| format!("{e}/slow{i}")).collect();
+        let refs: Vec<&str> = links.iter().map(String::as_str).collect();
+        let slow = (0..12)
+            .map(|i| (format!("/slow{i}"), html("late").delay(3000)))
+            .collect::<Vec<_>>();
+        let mut s = site(b, &[("/", linking(b, "/", &refs))], vec![]);
+        s.extend(slow);
+        s
+    });
+    let cfg = Config {
+        delay_ms: 0,
+        threads: 1,
+        timeout_secs: 1,
+        crawl_sitemaps: false,
+        ai_bots: false,
+        ..config()
+    };
+    let c = crawl(&[srv.url("/")], false, cfg);
+    let slow: Vec<_> = c.pages.iter().filter(|p| p.url.contains("/slow")).collect();
+    assert_eq!(slow.len(), 12, "every link is still reported");
+    let skipped = slow
+        .iter()
+        .filter(|p| p.status_text.contains("not tried"))
+        .count();
+    assert!((8..12).contains(&skipped), "{skipped} skipped");
+    assert!(get(&c, &srv, "/").is_some_and(|p| p.status == 200));
+}
+
+#[test]
+fn canonicalised_copies_and_meta_csp_raise_no_false_alarm() {
+    let hreflang = |b: &str| hreflang_tag(b, "/other");
+    let srv = Server::start(|b, _, _| {
+        let page = |path: &str, canonical: &str| {
+            linking(b, path, &["/copy", "/other", "/nocsp"])
+                .drop("<link rel=\"canonical\"")
+                .head(format!("<link rel=\"canonical\" href=\"{b}{canonical}\">"))
+                .head(hreflang(b))
+        };
+        let csp = r#"<meta http-equiv="Content-Security-Policy" content="default-src 'self'">"#;
+        let bare = |d: Doc| d.route().set("Content-Security-Policy", "");
+        site(
+            b,
+            &[("/other", linking(b, "/other", &["/"]))],
+            vec![
+                ("/", bare(page("/", "/").head(csp))),
+                ("/copy", page("/copy", "/").route()),
+                ("/nocsp", bare(linking(b, "/nocsp", &["/"]))),
+            ],
+        )
+    });
+    let cfg = Config {
+        crawl_sitemaps: false,
+        ai_bots: false,
+        ..config()
+    };
+    let c = crawl(&[srv.url("/")], false, cfg);
+    let audit = shouting_toad::audit::run(&c);
+    let hits = |id: &str| -> Vec<String> {
+        audit.hits[shouting_toad::checks::find(id).unwrap()]
+            .iter()
+            .map(|&i| c.pages[i].url.clone())
+            .collect()
+    };
+    assert_eq!(
+        hits("hreflang.missing_return"),
+        [srv.url("/")],
+        "/copy is canonicalised to /, so only / needs the link back"
+    );
+    assert_eq!(hits("hreflang.on_non_canonical"), [srv.url("/copy")]);
+    assert_eq!(hits("security.missing_csp"), [srv.url("/nocsp")]);
+}
+
 fn csv_col_index(header: &str, name: &str) -> usize {
     header
         .split(',')

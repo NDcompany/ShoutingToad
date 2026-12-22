@@ -818,7 +818,10 @@ fn run(sh: Arc<Shared>, seeds: Vec<Url>) {
         let has_local = held
             .iter()
             .any(|(_, p)| p.error_class.is_some_and(|c| c.is_local()));
-        let has_429 = held.iter().any(|(_, p)| p.status == 429);
+        let limited = |p: &Page| {
+            p.status == 429 || p.error_class == Some(crate::net::ErrorClass::RateLimited)
+        };
+        let has_429 = held.iter().any(|(_, p)| limited(p));
         if !sh.stop.load(Ordering::Relaxed) {
             let _ = sh
                 .tx
@@ -837,7 +840,7 @@ fn run(sh: Arc<Shared>, seeds: Vec<Url>) {
                         break;
                     }
                     let still_waiting = held.iter().any(|(j, p)| {
-                        p.status == 429
+                        limited(p)
                             && sh
                                 .hosts
                                 .ready_at(&host_key(&j.url))
@@ -1187,7 +1190,10 @@ fn worker(sh: Arc<Shared>) {
         if !sh.stop.load(Ordering::Relaxed) {
             let is_local = page.error_class.is_some_and(|c| c.is_local());
             let is_bot_check = page.error_class == Some(crate::net::ErrorClass::BotCheck);
-            if page.status == 429 && !is_bot_check && job.tries < 2 {
+            let is_limited = !is_bot_check
+                && (page.status == 429
+                    || page.error_class == Some(crate::net::ErrorClass::RateLimited));
+            if is_limited && job.tries < 2 {
                 let first_class = job
                     .first_error_class
                     .or(page.error_class)
@@ -1221,7 +1227,7 @@ fn worker(sh: Arc<Shared>) {
                 });
                 continue;
             }
-            if ((page.status == 429 && !is_bot_check) || is_local)
+            if (is_limited || is_local)
                 && sh.cfg.retry_pass
                 && !sh.in_retry_pass.load(Ordering::Relaxed)
             {
@@ -1374,7 +1380,28 @@ fn fetch_as(
     limit: usize,
     accept: &str,
 ) -> Result<Response, crate::net::FetchError> {
-    let r = fetch_once(sh, url, head, limit, accept, None)?;
+    let key = host_key(url);
+    // One dead host with hundreds of links must not cost a full timeout for each of them. Only for
+    // external links: the site itself and a listed URL are always tried.
+    let skippable = !sh.list_mode && !sh.replay && !is_internal(sh, url);
+    if skippable && sh.hosts.given_up(&key) {
+        return Err(crate::net::FetchError {
+            msg: format!(
+                "Timeout: not tried, {} requests in a row to this host timed out",
+                crate::hosts::GIVE_UP_AFTER
+            ),
+            class: crate::net::ErrorClass::Timeout,
+        });
+    }
+    let r = fetch_once(sh, url, head, limit, accept, None);
+    if skippable {
+        let timed_out = matches!(&r, Err(e) if e.class == crate::net::ErrorClass::Timeout);
+        sh.hosts.note(&key, timed_out);
+    }
+    if matches!(&r, Err(e) if e.class == crate::net::ErrorClass::RateLimited) {
+        sh.hosts.rate_limited(&key, Duration::from_secs(5));
+    }
+    let r = r?;
     if r.status == 429 && !sh.stop.load(Ordering::Relaxed) {
         // Retry-After is seconds or an HTTP date.
         let secs = header(&r.headers, "retry-after")
@@ -1820,7 +1847,9 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
             {
                 fetch_as(sh, &job.url, false, limit, accept)
             }
-            Err(_) => fetch_as(sh, &job.url, false, limit, accept),
+            Err(e) if e.class != crate::net::ErrorClass::RateLimited => {
+                fetch_as(sh, &job.url, false, limit, accept)
+            }
             other => other,
         }
     };
@@ -1838,12 +1867,14 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
     page.archive_timestamp = header(&resp.headers, ARCHIVE_TIMESTAMP_HEADER);
     // Only statuses a bot check answers with: a contact form with reCAPTCHA on a 404 page is
     // still a broken page.
-    let bot_check = if matches!(resp.status, 403 | 429 | 503)
+    let bot_check = if matches!(resp.status, 403 | 429 | 503 | 999)
+        || header(&resp.headers, "x-amzn-waf-action").is_some()
         || header(&resp.headers, "cf-mitigated").is_some()
         || header(&resp.headers, "x-vercel-mitigated").is_some()
     {
         let body_text = decode_body(&resp.body, &page.content_type);
         crate::ai_search::challenge(resp.status, &resp.headers, &body_text, 0)
+            .or_else(|| crate::ai_search::crawler_refusal(resp.status, &resp.headers, &body_text))
     } else {
         None
     };

@@ -542,6 +542,22 @@ pub(crate) fn challenge(
         .map(|(_, what, _)| what.to_string())
 }
 
+/// A refusal meant for crawlers, not visitors: LinkedIn's 999, an AWS WAF challenge (which can be a
+/// 202) and Akamai's "Access Denied" page.
+pub(crate) fn crawler_refusal(
+    status: u16,
+    headers: &[(String, String)],
+    body: &str,
+) -> Option<String> {
+    if status == 999 {
+        return Some("status 999, sent to crawlers".into());
+    }
+    if let Some(v) = header(headers, "x-amzn-waf-action") {
+        return Some(format!("AWS WAF ({})", v.trim()));
+    }
+    (status == 403 && body.contains("errors.edgesuite.net")).then(|| "Akamai access denied".into())
+}
+
 /// `directives` (a robots meta content or one X-Robots-Tag value) carries noindex/none for
 /// `token`: unprefixed directives apply to every crawler, "gptbot: noindex" only to GPTBot.
 pub fn noindex_for(directives: &str, token: Option<&str>) -> bool {

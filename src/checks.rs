@@ -150,7 +150,10 @@ fn err_kind(p: &Page) -> &'static str {
 }
 
 fn no_response(p: &Page) -> bool {
-    p.status == 0 && !p.blocked_by_robots && p.error.is_some()
+    p.status == 0
+        && !p.blocked_by_robots
+        && p.error.is_some()
+        && p.error_class != Some(crate::net::ErrorClass::RateLimited)
 }
 
 /// Error response or no response. 429 is rate limiting of this crawl, not a broken URL
@@ -160,6 +163,9 @@ fn broken(x: &Ctx, url: &str) -> bool {
     x.page(url).is_some_and(|t| {
         !t.blocked_by_robots
             && t.error_class != Some(crate::net::ErrorClass::BotCheck)
+            // Most browsers fetch a missing intermediate certificate themselves, so the page opens for
+            // visitors. It is still listed under SSL/TLS Error.
+            && (t.is_internal || t.error_class != Some(crate::net::ErrorClass::TlsUntrustedIssuer))
             && ((t.status >= 400 && t.status != 429 && t.header("cf-mitigated").is_none())
                 || no_response(t))
     })
@@ -713,7 +719,13 @@ fn response_codes(v: &mut Vec<Check>) {
                 priority: lower(pri),
                 description: desc.to_string(),
                 fix: fix.to_string(),
-                test: t(move |p, _| real(p) && p.is_internal == internal && p.status == code),
+                // A bot check answers 403 too: response.bot_check reports those.
+                test: t(move |p, _| {
+                    real(p)
+                        && p.is_internal == internal
+                        && p.status == code
+                        && p.error_class != Some(crate::net::ErrorClass::BotCheck)
+                }),
             });
         }
         for (code, label, desc) in more5xx {
@@ -764,7 +776,7 @@ fn response_codes(v: &mut Vec<Check>) {
             test: t(move |p, _| {
                 real(p)
                     && p.is_internal == internal
-                    && p.status >= 500
+                    && (500..600).contains(&p.status)
                     && ![500, 501, 502, 503, 504].contains(&p.status)
             }),
         });
@@ -936,9 +948,9 @@ fn security(v: &mut Vec<Check>) {
                 .is_some_and(|h| !h.to_ascii_lowercase().contains("includesubdomains"))
     );
     add!(v, "security.missing_csp", CAT, Warning, Low, "Missing Content-Security-Policy",
-        "No Content-Security-Policy header to limit which scripts and resources may run. It is a key defence against XSS.",
+        "No Content-Security-Policy, as a header or a meta tag, to limit which scripts and resources may run. It is a key defence against XSS.",
         "Add a Content-Security-Policy header, starting in report-only mode.",
-        |p, _| ih(p) && !header_has(p, "content-security-policy"));
+        |p, _| ih(p) && !header_has(p, "content-security-policy") && !hd(p).is_some_and(|h| h.csp_meta));
     add!(
         v,
         "security.csp_unsafe_inline",
@@ -2994,7 +3006,8 @@ fn hreflang(v: &mut Vec<Check>) {
     add!(v, "hreflang.missing_return", CAT, Issue, High, "Missing Return Links",
         "Pages this page names as alternates do not link back. Hreflang only works when the annotations are reciprocal.",
         "Add matching hreflang tags on every alternate page.",
-        |p, x| hl(p).is_some_and(|h| h.hreflang.iter().any(|(_, u)| u != &p.url && x.page(u).and_then(hd).is_some_and(|t| !t.hreflang.iter().any(|(_, back)| back == &p.url)))));
+        // A copy whose canonical points elsewhere cannot expect a link back: hreflang.on_non_canonical names it.
+        |p, x| self_canonical(p) && hl(p).is_some_and(|h| h.hreflang.iter().any(|(_, u)| u != &p.url && x.page(u).and_then(hd).is_some_and(|t| !t.hreflang.iter().any(|(_, back)| back == &p.url)))));
     add!(v, "hreflang.inconsistent_return", CAT, Warning, Medium, "Inconsistent Language in Return Links",
         "An alternate page links back to this page with a different language-region code than this page uses for itself.",
         "Use the same code for a URL everywhere it is referenced.",

@@ -101,6 +101,9 @@ pub struct HtmlData {
     pub amphtml: Option<String>,
     pub is_amp: bool,
     pub meta_refresh: Option<String>,
+    /// A `<meta http-equiv="Content-Security-Policy">` with a policy in it.
+    #[serde(default)]
+    pub csp_meta: bool,
     pub base_href: Option<String>,
 
     pub h1: Vec<String>,

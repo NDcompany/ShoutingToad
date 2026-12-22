@@ -550,6 +550,7 @@ pub fn parse_html_probed(raw: &str, page_url: &Url, probes: &[crate::rules::Prob
                 }
                 match attr_lower(&el, "http-equiv").as_str() {
                     "refresh" => d.meta_refresh = Some(content.clone()),
+                    "content-security-policy" => d.csp_meta |= !content.is_empty(),
                     "content-type" if d.charset.is_none() => {
                         d.charset = charset_from_content_type(&content);
                     }

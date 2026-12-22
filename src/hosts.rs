@@ -14,7 +14,13 @@ pub struct HostTable {
 pub struct HostState {
     pub next: Option<Instant>,
     pub backoff: Duration,
+    /// Timeouts in a row; any answer resets it.
+    pub timeouts: u32,
 }
+
+/// Timeouts in a row after which a host counts as not answering (a link check can cost two: HEAD,
+/// then GET).
+pub const GIVE_UP_AFTER: u32 = 6;
 
 /// Lower-case host plus `:port` when the URL has an explicit port; empty string when unparseable.
 pub fn host_key(url: &str) -> String {
@@ -56,6 +62,22 @@ impl HostTable {
         state.next = Some(state.next.map_or(until, |n| n.max(until)));
     }
 
+    /// Count a timeout, or reset the count when the host answered in any way.
+    pub fn note(&self, key: &str, timed_out: bool) {
+        let mut map = self.inner.lock().unwrap();
+        if timed_out {
+            map.entry(key.to_string()).or_default().timeouts += 1;
+        } else if let Some(s) = map.get_mut(key) {
+            s.timeouts = 0;
+        }
+    }
+
+    /// The host timed out `GIVE_UP_AFTER` times in a row.
+    pub fn given_up(&self, key: &str) -> bool {
+        let map = self.inner.lock().unwrap();
+        map.get(key).is_some_and(|s| s.timeouts >= GIVE_UP_AFTER)
+    }
+
     /// A response that was not a 429: halve the host's back-off, so one 429 does not slow the
     /// rest of a long crawl (gone once it is under 250 ms).
     pub fn ok(&self, key: &str) {
@@ -88,6 +110,22 @@ mod tests {
         assert_eq!(host_key("http://127.0.0.1:8081/a"), "127.0.0.1:8081");
         assert_eq!(host_key("http://example.com:80/a"), "example.com");
         assert_eq!(host_key("not a url"), "");
+    }
+
+    #[test]
+    fn gives_up_only_after_timeouts_in_a_row() {
+        let t = HostTable::default();
+        for _ in 0..GIVE_UP_AFTER - 1 {
+            t.note("a", true);
+        }
+        assert!(!t.given_up("a"));
+        t.note("a", false);
+        t.note("a", true);
+        assert!(!t.given_up("a"), "an answer resets the count");
+        for _ in 1..GIVE_UP_AFTER {
+            t.note("a", true);
+        }
+        assert!(t.given_up("a") && !t.given_up("b"));
     }
 
     #[test]

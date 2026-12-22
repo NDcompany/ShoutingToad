@@ -1,0 +1,41 @@
+# Changelog
+
+## 1.1.0
+
+An update for crawls that run for a long time, over many sites, or over pages that are no longer live.
+
+### Added
+
+- **Wayback Machine.** `wayback list`, `wayback history`, `wayback download` (a browsable mirror, resumable) and `wayback relink`. `list --wayback <year>` runs every check on the archived copy of each URL.
+- **WARC and Common Crawl.** `list --warc <file>` audits the responses in a WARC file, and `list --cc-index <crawl-id>` looks URLs up in Common Crawl. Neither sends a request to the sites themselves.
+- **Saved pages.** `--save-html` keeps every fetched page, `reextract` runs new `--search` and `--extract` patterns over them offline, and `list --from-store` audits them again.
+- **Technology detection** in `tech.csv`: platforms, analytics, tag managers, booking and review widgets and more. Add your own with `--fingerprints`.
+- **Structured data, hosts and robots.txt as data:** `schema.csv` (parsed JSON-LD business details), `hosts.csv` (one row per host with errors, bot checks and TLS certificate) and `robots.csv` (every host's rules). `--dns-records` adds DNS records and a hosting guess.
+- **Published contacts:** `--contacts` lists role email addresses, social profiles and company IDs.
+- **Key pages in list mode:** `--per-site-pages <n>` also fetches each site's price, booking, contact and similar pages.
+- **NDJSON output** with `--format ndjson`, one object per URL, written while the crawl runs ([schema](docs/ndjson.md)).
+- **Resume:** `--resume` continues a run that stopped.
+- **`sample`** draws a repeatable sample from a crawl or CSV and can check each URL again. **`scan`** gives a quick look at one site as text or JSON. **`export-bundles`** writes one compact JSON file per page.
+- **`--dns` and `--doh`** choose the DNS resolver, `--follow-hreflang` checks return links in list mode, `--exports` picks the files to write, and `run.json` records the version, settings and timings of every run.
+- `--help` on every command.
+
+### Changed
+
+- `--delay` and rate-limit pauses apply to each host, so one slow site no longer holds up the others.
+- A 429 is waited out (`Retry-After`, up to 300 seconds by default) and tried again at the end of the crawl. URLs that stay rate limited are listed as not checked.
+- List mode follows redirects to other hosts and reports the final URL and status.
+- Failures on our side (local network, temporary DNS) are retried and kept apart from dead domains. `--max-local-errors` stops a run whose own connection was down from looking like a web full of dead sites.
+- `validate-redirects` follows instant meta refreshes and compares `#fragments` correctly.
+
+### Fixed
+
+- Links to sites that refuse crawlers but open for visitors are no longer reported as broken: Cloudflare, Vercel, Shopify, AWS WAF and Akamai checks, and LinkedIn's status 999, which used to be listed as a server error.
+- An external host that stops answering is given up after 6 timeouts in a row. Its other links are listed as not tried.
+- An HTTP/2 connection closed for sending too many requests counts as rate limiting and is tried again.
+- External sites with an incomplete certificate chain are listed under SSL/TLS Error only, not also as broken links.
+- "Missing Return Links" no longer fires on copies of a page whose canonical points at the clean URL.
+- "Missing Content-Security-Policy" accepts a policy in a meta tag.
+
+## 1.0.0
+
+First release.

@@ -73,6 +73,9 @@ pub fn classify_chain(e: &(dyn Error + 'static)) -> ErrorClass {
     if let Some(c) = visit_error(e, &mut classify_typed) {
         return c;
     }
+    if says_slow_down(e) {
+        return ErrorClass::RateLimited;
+    }
     if let Some(c) = classify_dns_chain(e) {
         return c;
     }
@@ -170,6 +173,17 @@ fn classify_io(io: &std::io::Error) -> Option<ErrorClass> {
     None
 }
 
+/// HTTP/2 ENHANCE_YOUR_CALM: the server drops the connection because we ask too much of it.
+// ponytail: h2 is not a direct dependency, so this reads its message, not its type.
+fn says_slow_down(e: &(dyn Error + 'static)) -> bool {
+    visit_error(e, &mut |err| {
+        err.to_string()
+            .contains("excessive load generating behavior")
+            .then_some(())
+    })
+    .is_some()
+}
+
 fn classify_dns_chain(e: &(dyn Error + 'static)) -> Option<ErrorClass> {
     let mut combined = String::new();
     visit_error(e, &mut |err| {
@@ -217,6 +231,14 @@ mod tests {
 
         let invalid = std::io::Error::from(ErrorKind::InvalidInput);
         assert_eq!(classify_chain(&invalid), ErrorClass::LocalIo);
+    }
+
+    #[test]
+    fn http2_calm_is_rate_limiting() {
+        let calm = std::io::Error::other(
+            "http2 error: connection error received: detected excessive load generating behavior",
+        );
+        assert_eq!(classify_chain(&calm), ErrorClass::RateLimited);
     }
 
     #[test]
