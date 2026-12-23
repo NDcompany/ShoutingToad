@@ -96,6 +96,8 @@ const OPT_CRAWL_TAIL: &str =
     --render-tabs <N>       Browser tabs rendering at once (default 4)
     --phone                 Render, and check each page on a phone screen: scrolls sideways, tap
                             targets too small, small text (loads images, so it is slower)
+    --screenshots <DIR>     Like --phone, and save a full-page desktop and phone picture of every
+                            page in DIR, with index.csv
     --crux-key <KEY>        Google API key for Chrome UX Report field data (Core Web
                             Vitals); or set CRUX_API_KEY. Never written to disk
     --crux-max-urls <N>     Indexable URLs to query in CrUX besides the origin (default 500)
@@ -546,6 +548,11 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
             "--render" => cfg.render = true,
             "--chrome" => {
                 cfg.browser_path = val("--chrome")?;
+                cfg.render = true;
+            }
+            "--screenshots" => {
+                cfg.screenshots = val("--screenshots")?;
+                cfg.phone = true;
                 cfg.render = true;
             }
             "--phone" => {

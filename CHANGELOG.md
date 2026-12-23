@@ -1,10 +1,13 @@
 # Changelog
 
-## Unreleased
+## 1.3.0
+
+Every page can now be checked on a phone screen and photographed on desktop and phone. 480 checks.
 
 ### Added
 
 - **`--phone`** checks every page on a phone screen 390 pixels wide: pages that scroll sideways (and the elements that cause it), links and buttons too small to tap (WCAG 2.5.8), and mostly small text. It uses the Chrome or Edge on this computer, like `--render`, and loads the pictures, so it is slower.
+- **`--screenshots DIR`** saves a full-page picture of every page as it looks on a desktop and on a phone, with an `index.csv` that says which file belongs to which URL. Pages that scroll inside a box are opened up, and the browser asks sites for reduced motion, so sections that fade in are there; on a site that ignores this, one can still be missing. Pictures stop at 12,000 pixels. It includes everything `--phone` does.
 - **`render_details.csv`** names what each check on a rendered page found: the elements with low contrast, without visible focus or out of reach of the keyboard, the JavaScript errors, and the phone layout problems.
 
 ### Fixed
