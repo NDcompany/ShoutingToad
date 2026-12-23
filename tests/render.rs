@@ -71,6 +71,46 @@ console.error('fixture boom');
             &format!("<title>Slow toad page</title><link rel=\"canonical\" href=\"{base}/slow\">"),
         ),
     );
+    // Phone layout: a wide box, crowded tiny links and small print...
+    s.insert(
+        "/phone-bad".into(),
+        page(
+            &format!(
+                "<h1>Wide</h1><div id=\"wide\" style=\"width:700px\">A box that is too wide</div>\
+                 <div id=\"crowd\" style=\"font-size:8px;line-height:9px\"><a href=\"/good\">one</a><br><a href=\"/\">two</a></div>\
+                 <p style=\"font-size:10px\">{}</p>",
+                prose("tiny", 80)
+            ),
+            &format!("<title>Bad on phones</title><link rel=\"canonical\" href=\"{base}/phone-bad\">"),
+        ),
+    );
+    // ...a wide picture far down the page, loaded only on scrolling...
+    s.insert(
+        "/phone-image".into(),
+        page(
+            "<h1>Picture</h1><div style=\"height:9000px\">Tall</div><img id=\"photo\" alt=\"A toad\" loading=\"lazy\" src=\"/wide.svg\">",
+            &format!("<title>Picture on phones</title><link rel=\"canonical\" href=\"{base}/phone-image\">"),
+        ),
+    );
+    s.insert(
+        "/wide.svg".into(),
+        html("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"900\" height=\"60\"/>")
+            .set("Content-Type", "image/svg+xml"),
+    );
+    // ...and the same things done in ways that are fine.
+    s.insert(
+        "/phone-ok".into(),
+        page(
+            &format!(
+                "<h1>Fits</h1><div style=\"overflow-x:auto\"><table style=\"width:700px\"><tr><th scope=\"col\">A table that scrolls in its own box</th></tr></table></div>\
+                 <div style=\"overflow:hidden;width:300px\"><div style=\"width:900px\">A slider</div></div>\
+                 <p>A sentence with <a href=\"/good\">a link</a> and <a href=\"/\">another</a> in the middle of it.</p>\
+                 <p><a href=\"/good\" style=\"display:inline-block;padding:12px\">Big enough</a> <label><input type=\"checkbox\"> Yes</label></p><p>{}</p>",
+                prose("fine", 80)
+            ),
+            &format!("<title>Fine on phones</title><link rel=\"canonical\" href=\"{base}/phone-ok\">"),
+        ),
+    );
     s.insert(
         "/hang.js".into(),
         Route::new(200, "text/javascript", "1").delay(20_000),
@@ -107,12 +147,14 @@ fn renders_js_site_compares_raw_and_rendered_and_cleans_up() {
     let cfg = shouting_toad::crawler::Config {
         render: true,
         render_tabs: 2,
+        phone: true,
         threads: 4,
         timeout_secs: 5,
         check_external: false,
         ..config()
     };
-    let a = Audited::new(crawl(&[srv.url("/")], false, cfg.clone()), &srv.base);
+    let seeds = ["/", "/phone-bad", "/phone-ok", "/phone-image"].map(|p| srv.url(p));
+    let a = Audited::new(crawl(&seeds, false, cfg.clone()), &srv.base);
     assert_eq!(render::live_browsers(), 0, "browser left running");
     assert_eq!(profile_dirs(), 0, "browser profile left behind");
 
@@ -166,6 +208,40 @@ fn renders_js_site_compares_raw_and_rendered_and_cleans_up() {
         a.hit(id, "/");
     }
     a.hit("render.timeout", "/slow");
+    let phone = |path: &str| a.page(path).rendered.as_ref().unwrap().phone.clone();
+    let bad = phone("/phone-bad").expect("phone layout measured");
+    assert!((300..=340).contains(&bad.overflow_px), "{bad:?}");
+    assert!(
+        bad.overflow.len() == 1 && bad.overflow[0].contains("wide"),
+        "{bad:?}"
+    );
+    assert_eq!(bad.small_targets, 2, "{bad:?}");
+    assert!(bad.small_text_pct > 80, "{bad:?}");
+    let image = phone("/phone-image").expect("phone layout measured");
+    assert!(
+        image.overflow_px > 500 && image.overflow[0].contains("photo"),
+        "{image:?}"
+    );
+    let ok = phone("/phone-ok").expect("phone layout measured");
+    assert_eq!(
+        (ok.overflow_px, ok.small_targets, ok.small_text_pct),
+        (0, 0, 0),
+        "{ok:?}"
+    );
+    for id in PHONE {
+        a.hit(id, "/phone-bad");
+    }
+    let details =
+        shouting_toad::report::render_details_csv_to(Vec::new(), &a.crawl, &a.audit).unwrap();
+    let details = String::from_utf8(details).unwrap();
+    for part in [
+        "mobile.scrolls_sideways,",
+        "photo",
+        "a11y.low_contrast,",
+        "fixture boom",
+    ] {
+        assert!(details.contains(part), "{part} not in {details}");
+    }
     // the page only reachable through a JavaScript link was crawled, and counts as linked
     a.find("/js-only").expect("/js-only crawled");
     a.no_hit("links.no_inlinks", "/js-only");
@@ -173,7 +249,7 @@ fn renders_js_site_compares_raw_and_rendered_and_cleans_up() {
     assert!(
         !good
             .iter()
-            .any(|c| c.starts_with("render.") || RENDER_A11Y.contains(c)),
+            .any(|c| c.starts_with("render.") || RENDER_A11Y.contains(c) || PHONE.contains(c)),
         "{good:?}"
     );
     assert!(a.page("/good").rendered.as_ref().unwrap().focus_tested >= 1);
@@ -250,6 +326,12 @@ fn renders_js_site_compares_raw_and_rendered_and_cleans_up() {
         "browser left running after an early stop"
     );
 }
+
+const PHONE: [&str; 3] = [
+    "mobile.scrolls_sideways",
+    "mobile.small_tap_targets",
+    "mobile.small_text",
+];
 
 const RENDER_A11Y: [&str; 3] = [
     "a11y.low_contrast",

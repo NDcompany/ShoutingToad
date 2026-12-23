@@ -94,6 +94,8 @@ const OPT_CRAWL_TAIL: &str =
                             (compares raw and rendered HTML; adds contrast and focus checks)
     --chrome <PATH>         Browser to render with (default: detect Chrome, Chromium, Edge)
     --render-tabs <N>       Browser tabs rendering at once (default 4)
+    --phone                 Render, and check each page on a phone screen: scrolls sideways, tap
+                            targets too small, small text (loads images, so it is slower)
     --crux-key <KEY>        Google API key for Chrome UX Report field data (Core Web
                             Vitals); or set CRUX_API_KEY. Never written to disk
     --crux-max-urls <N>     Indexable URLs to query in CrUX besides the origin (default 500)
@@ -114,7 +116,7 @@ const OPT_CRAWL_TAIL: &str =
     --no-tech  Skip technology detection
     --contacts              Extract published role email addresses, social profiles and company IDs (writes contacts.csv)
     --format <csv|ndjson|both>  csv (default) writes the CSV and HTML reports; ndjson writes pages.ndjson, one JSON object per URL (see docs/ndjson.md); both writes all
-    --exports <LIST>  Files to write, comma-separated: report, issues, issue_urls, internal, inlinks, outlinks, images, redirects, ai_bots, accessibility, crawl, retry_pass, robots, hosts, tech, contacts, schema, hreflang, or all (default all; list mode over 5,000 URLs leaves out inlinks, outlinks and images)
+    --exports <LIST>  Files to write, comma-separated: report, issues, issue_urls, internal, inlinks, outlinks, images, redirects, ai_bots, accessibility, crawl, retry_pass, robots, hosts, tech, contacts, schema, hreflang, render_details, or all (default all; list mode over 5,000 URLs leaves out inlinks, outlinks and images)
     --timings  Print how long each report file took to write
     --resume                Continue a run that stopped, in the same --out folder: list mode skips URLs already in pages.ndjson; a site crawl continues from checkpoint.json
     --quiet                 Only print the summary";
@@ -139,7 +141,7 @@ const OPT_LIST: &str =
 const OUT_CRAWL: &str =
     "    crawl, list: report.html, issues.csv, issue_urls.csv, internal.csv, inlinks.csv,
         outlinks.csv, images.csv, redirects.csv, ai_bots.csv, robots.csv, hosts.csv,
-        tech.csv, contacts.csv, schema.csv, hreflang.csv, retry_pass.csv, accessibility.html, accessibility.csv, crawl.shoutingtoad (open in the app)
+        tech.csv, contacts.csv, schema.csv, hreflang.csv, render_details.csv, retry_pass.csv, accessibility.html, accessibility.csv, crawl.shoutingtoad (open in the app)
     robots.csv: every host's robots.txt (status, rules for our user agent, sitemaps, AI bots blocked)
     hosts.csv: one row per host: pages tried and OK, the main error class and first error, rate limits, bot checks, the TLS certificate, and (with --dns-records) a, aaaa, cname_chain, ns, mx, hosting_guess and dns_error
     run.json: the version, the command, every setting, timings and error class counts
@@ -348,7 +350,7 @@ impl Format {
     }
 }
 
-const VALID_EXPORTS: [&str; 18] = [
+const VALID_EXPORTS: [&str; 19] = [
     "report",
     "issues",
     "issue_urls",
@@ -367,6 +369,7 @@ const VALID_EXPORTS: [&str; 18] = [
     "contacts",
     "schema",
     "hreflang",
+    "render_details",
 ];
 
 fn parse_exports(raw: &str) -> Result<std::collections::HashSet<String>, String> {
@@ -413,6 +416,7 @@ fn export_key(filename: &str) -> &'static str {
         "contacts.csv" => "contacts",
         "schema.csv" => "schema",
         "hreflang.csv" => "hreflang",
+        "render_details.csv" => "render_details",
         _ => unreachable!("unknown export file {filename}"),
     }
 }
@@ -542,6 +546,10 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
             "--render" => cfg.render = true,
             "--chrome" => {
                 cfg.browser_path = val("--chrome")?;
+                cfg.render = true;
+            }
+            "--phone" => {
+                cfg.phone = true;
                 cfg.render = true;
             }
             "--render-tabs" => {
@@ -1090,6 +1098,14 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
         exports.push((
             "schema.csv",
             Box::new(move || report::schema_csv_to(file("schema.csv")?, c).map(drop)),
+        ));
+    }
+    if c.pages.iter().any(|p| p.rendered.is_some()) {
+        exports.push((
+            "render_details.csv",
+            Box::new(move || {
+                report::render_details_csv_to(file("render_details.csv")?, c, a).map(drop)
+            }),
         ));
     }
     if !hreflang_rows.is_empty() {

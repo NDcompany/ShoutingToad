@@ -106,7 +106,7 @@ shouting-toad page-data report/crawl.shoutingtoad --gsc Pages.csv --ga4 ga4.csv 
 shouting-toad --help            # or --help after any command
 ```
 
-Each run writes `report.html`, `issues.csv`, `issue_urls.csv`, `internal.csv`, `inlinks.csv`, `outlinks.csv`, `images.csv`, `redirects.csv`, `ai_bots.csv`, `robots.csv`, `hosts.csv`, `tech.csv`, `schema.csv`, `accessibility.html`, `accessibility.csv`, `run.json` and `crawl.shoutingtoad` (which opens in the app). `--exports` picks the ones you want, and `--format ndjson` writes [one JSON object per URL](docs/ndjson.md) instead. What changed in each version is in the [changelog](CHANGELOG.md).
+Each run writes `report.html`, `issues.csv`, `issue_urls.csv`, `internal.csv`, `inlinks.csv`, `outlinks.csv`, `images.csv`, `redirects.csv`, `ai_bots.csv`, `robots.csv`, `hosts.csv`, `tech.csv`, `schema.csv`, `render_details.csv` (with `--render`), `accessibility.html`, `accessibility.csv`, `run.json` and `crawl.shoutingtoad` (which opens in the app). `--exports` picks the ones you want, and `--format ndjson` writes [one JSON object per URL](docs/ndjson.md) instead. What changed in each version is in the [changelog](CHANGELOG.md).
 
 Add `--render` to render pages with your installed Chrome or Edge (`--chrome <path>` to pick one, `--render-tabs <n>` for parallel tabs), and `--crux-key <key>` (or the `CRUX_API_KEY` environment variable) for Core Web Vitals field data.
 
