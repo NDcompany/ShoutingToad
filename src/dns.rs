@@ -157,6 +157,14 @@ impl Inner {
                         msg: format!("DNS lookup task failed: {e}"),
                     }),
                     Ok(Err(e)) => {
+                        // Out of file handles, the system calls the host unknown or reports a stray
+                        // "Invalid argument": never take that for a dead domain.
+                        if let Err(limit) = crate::net::spare_file_handles() {
+                            return Err(DnsError {
+                                kind: DnsErrorKind::Temporary,
+                                msg: format!("DNS lookup not possible: {limit}"),
+                            });
+                        }
                         let msg = e.to_string();
                         let kind = classify_known_dns_text(&msg.to_ascii_lowercase());
                         Err(DnsError { kind, msg })

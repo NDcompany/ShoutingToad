@@ -43,5 +43,8 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [build-dependencies]
 winresource = "0.1"

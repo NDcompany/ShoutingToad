@@ -3774,3 +3774,57 @@ fn list_cc_index_rate_limited_exits_4() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// One connection per host stays open for a while, so a long list used to run out of files and
+/// report the rest as broken links and dead domains.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_list_of_many_hosts_survives_a_low_open_file_limit() {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for conn in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let mut conn = conn;
+                let mut line = String::new();
+                // keep-alive: answer every request on the connection
+                while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
+                    if line == "\r\n" {
+                        let _ = conn.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 13\r\n\r\n<h1>Toad</h1>",
+                        );
+                    }
+                    line.clear();
+                }
+            });
+        }
+    });
+
+    let dir = out_dir("many_hosts");
+    std::fs::create_dir_all(&dir).unwrap();
+    let urls = dir.join("urls.txt");
+    let list: String = (0..300)
+        .map(|i| format!("http://127.0.{}.{}:{port}/\n", i / 250 + 1, i % 250 + 1))
+        .collect();
+    std::fs::write(&urls, list).unwrap();
+    let out = std::process::Command::new("sh")
+        .args(["-c", "ulimit -Sn 128; exec \"$0\" \"$@\""])
+        .arg(env!("CARGO_BIN_EXE_shouting-toad"))
+        .args(["list", urls.to_str().unwrap()])
+        .args(["--out", dir.join("crawl").to_str().unwrap()])
+        .args(["--no-external", "--no-resources", "--no-ai-bots", "--quiet"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let csv = std::fs::read_to_string(dir.join("crawl").join("internal.csv")).unwrap();
+    let page = format!(":{port}/,HTML,200,OK,");
+    let ok = csv.lines().filter(|l| l.contains(&page)).count();
+    assert_eq!(ok, 300, "{}", csv.lines().last().unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}

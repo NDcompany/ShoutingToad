@@ -173,6 +173,36 @@ fn classify_io(io: &std::io::Error) -> Option<ErrorClass> {
     None
 }
 
+/// Raise this process's own open-file limit as far as the system allows, up to 10,240: a list
+/// crawl holds a connection per recent host, and the usual limit is 1,024 (256 on macOS).
+pub fn raise_open_file_limit() {
+    #[cfg(unix)]
+    {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: both calls only read or write the struct passed in. A failure keeps the old limit.
+        unsafe {
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 {
+                let want = limit.rlim_max.min(10_240);
+                if limit.rlim_cur < want {
+                    limit.rlim_cur = want;
+                    libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+                }
+            }
+        }
+    }
+}
+
+/// An error when fewer than five more files can be opened, which is what a name lookup needs.
+pub(crate) fn spare_file_handles() -> std::io::Result<()> {
+    let probes: std::io::Result<Vec<_>> = (0..5)
+        .map(|_| std::net::UdpSocket::bind("127.0.0.1:0"))
+        .collect();
+    probes.map(drop)
+}
+
 /// HTTP/2 ENHANCE_YOUR_CALM: the server drops the connection because we ask too much of it.
 // ponytail: h2 is not a direct dependency, so this reads its message, not its type.
 fn says_slow_down(e: &(dyn Error + 'static)) -> bool {
