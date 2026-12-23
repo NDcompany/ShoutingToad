@@ -102,6 +102,7 @@ shouting-toad wayback history https://example.com
 shouting-toad list urls.txt --wayback 2020 --out archived
 shouting-toad scan https://example.com --json
 shouting-toad sample report/crawl.shoutingtoad --where "Status Code=404" --recheck
+shouting-toad page-data report/crawl.shoutingtoad --gsc Pages.csv --ga4 ga4.csv --out page-data.csv
 shouting-toad --help            # or --help after any command
 ```
 
