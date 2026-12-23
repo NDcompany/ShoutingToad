@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.3.0
+
+Every page can now be checked on a phone screen and photographed on desktop and phone. 480 checks.
 
 ### Added
 

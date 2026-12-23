@@ -26,7 +26,7 @@
 ## Features
 
 - **Fast, polite crawler.** Multi-threaded, with a configurable request delay. Respects robots.txt by default (one checkbox, or `--ignore-robots`, turns that off for sites you own), reads XML, RSS, Atom and text sitemaps, handles gzip and Brotli, and follows redirects, canonicals, hreflang and pagination links.
-- **477 checks across 30 categories.** Each finding comes with its type (Issue, Warning or Opportunity), a priority, what it means and how to fix it.
+- **480 checks across 30 categories.** Each finding comes with its type (Issue, Warning or Opportunity), a priority, what it means and how to fix it.
 - **AI search readiness.** Checks what AI crawlers can really fetch, not just what robots.txt says: the start page and the most-linked pages are requested with the published user agents of 18 AI crawlers (search, user-triggered and training bots from OpenAI, Anthropic, Perplexity, Google, Apple, Meta, Common Crawl and others) and compared with a normal request, so firewall and CDN blocks, bot challenges, thinner content and bot-specific noindex show up. It also flags content AI crawlers cannot see without JavaScript and scores how quotable each section of a page is.
 - **Site-wide analysis.** Finds duplicate and near-duplicate content, orphan pages, redirect chains and loops, broken internal and external links, hreflang return links, canonical chains, crawl depth and sitemap problems.
 - **Health score and overview dashboard.** See what matters first, then click any issue to list every affected URL.
@@ -45,6 +45,7 @@
 - **Site migrations.** Proposes a redirect for every old URL (same path, then title or H1, similar content, similar URL words) with a confidence score, lets you correct it, and exports the map plus ready-to-paste Apache, Nginx, Netlify and Cloudflare rules. Then checks the live redirects for 302s, chains, 404s and wrong targets.
 - **Headless CLI** for scripts and CI pipelines, with exit codes for quality gates.
 - **Optional JavaScript rendering.** Renders pages with the Chrome, Chromium or Edge already on your computer (nothing is downloaded) and shows **raw vs rendered** side by side: what browsers and Google see against what crawlers that don't run JavaScript, such as most AI crawlers, see. Flags content, links, titles, canonicals and robots tags that only exist after JavaScript, JavaScript errors and render timeouts, and follows links that only appear after rendering.
+- **Phone layout and screenshots.** `--phone` lays every page out on a phone screen and flags pages that scroll sideways, links and buttons too small to tap, and small text. `--screenshots <dir>` also saves a full-page picture of every page on a desktop and on a phone.
 - **Accessibility (WCAG 2.2 / EAA) starter report.** Maps the accessibility, mobile and image checks to WCAG 2.2 success criteria (Level A and AA), with pass/fail counts and affected URLs. With rendering on it also measures text colour contrast (1.4.3), visible keyboard focus (2.4.7) and mouse-only click handlers (2.1.1). Automated testing covers only part of WCAG; the report says so plainly and is not a compliance statement.
 - **Core Web Vitals field data.** With your own free Google API key for the Chrome UX Report, adds real-user LCP, INP, CLS, FCP and TTFB (phone and desktop) for the site and each indexable URL, and flags poor and needs-improvement values. The key is never saved to disk.
 - **No account, no limits, no telemetry.** It only talks to the site you crawl and, if you choose, your AI provider and the Chrome UX Report API.
@@ -108,7 +109,7 @@ shouting-toad --help            # or --help after any command
 
 Each run writes `report.html`, `issues.csv`, `issue_urls.csv`, `internal.csv`, `inlinks.csv`, `outlinks.csv`, `images.csv`, `redirects.csv`, `ai_bots.csv`, `robots.csv`, `hosts.csv`, `tech.csv`, `schema.csv`, `render_details.csv` (with `--render`), `accessibility.html`, `accessibility.csv`, `run.json` and `crawl.shoutingtoad` (which opens in the app). `--exports` picks the ones you want, and `--format ndjson` writes [one JSON object per URL](docs/ndjson.md) instead. What changed in each version is in the [changelog](CHANGELOG.md).
 
-Add `--render` to render pages with your installed Chrome or Edge (`--chrome <path>` to pick one, `--render-tabs <n>` for parallel tabs), and `--crux-key <key>` (or the `CRUX_API_KEY` environment variable) for Core Web Vitals field data.
+Add `--render` to render pages with your installed Chrome or Edge (`--chrome <path>` to pick one, `--render-tabs <n>` for parallel tabs), `--phone` to also check each page on a phone screen, `--screenshots <dir>` to keep full-page pictures as well, and `--crux-key <key>` (or the `CRUX_API_KEY` environment variable) for Core Web Vitals field data.
 
 `--search <regex>` counts matches in each page's HTML and `--extract <regex>` keeps them (up to 50 a page) in `internal.csv`. `--save-html <dir>` keeps every fetched HTML page, gzip-compressed, with an `index.csv` (`--save-html-max-kb` caps the page size, default 5120); `shouting-toad reextract <dir> --extract <regex> [--search <regex>] --out results.csv` then re-runs extraction over the kept pages offline, without crawling again.
 
@@ -197,7 +198,7 @@ In the app: **Configuration → Rule packs…**. Starter packs for Shopify, Word
 | Performance | 18 | Slow responses, compression, HTTP/2, caching, render-blocking scripts, DOM size, page weight |
 | Core Web Vitals | 12 | Poor or needs-improvement LCP, INP and CLS field data, per URL and for the whole site (needs a CrUX API key) |
 | Rendering | 9 | Content and links only visible after JavaScript, title/H1/canonical/robots changed by JavaScript, JS errors, render timeouts (needs rendering on) |
-| Mobile | 7 | Viewport, zoom disabled, plugins, icons |
+| Mobile | 10 | Viewport, zoom disabled, plugins, icons; with `--phone`, sideways scrolling, small tap targets and small text |
 | Accessibility | 16 | Language, link and button names, form labels, captions, landmarks; with rendering on, colour contrast, visible focus and keyboard access |
 | Validation | 12 | Doctype, invalid `<head>` elements, character encoding |
 | AMP | 3 | Broken or invalid AMP links |
