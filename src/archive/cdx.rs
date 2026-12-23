@@ -135,6 +135,8 @@ pub struct CdxQuery {
     pub max_rows: Option<usize>,
     /// Resume key from an earlier stopped query.
     pub resume_key: Option<String>,
+    /// Ask for the last `max_rows` rows of the range (oldest first) instead of the first ones.
+    pub newest: bool,
 }
 
 impl CdxQuery {
@@ -152,6 +154,7 @@ impl CdxQuery {
             page_size: 5000,
             max_rows: None,
             resume_key: None,
+            newest: false,
         }
     }
 }
@@ -273,7 +276,9 @@ impl CdxClient {
                 on_page(slice)
             };
 
-            if !keep_going || truncated || q.max_rows.is_some_and(|m| total_rows >= m) {
+            // The key that comes with the last rows of a range leads nowhere useful.
+            let last = q.newest || q.max_rows.is_some_and(|m| total_rows >= m);
+            if !keep_going || truncated || last {
                 return Ok(CdxOutcome {
                     rows: total_rows,
                     resume_key: next_key,
@@ -470,7 +475,8 @@ fn build_cdx_url(
         if let Some(collapse) = q.collapse.as_deref().filter(|s| !s.is_empty()) {
             qp.append_pair("collapse", collapse);
         }
-        qp.append_pair("limit", &limit.to_string());
+        let sign = if q.newest { "-" } else { "" };
+        qp.append_pair("limit", &format!("{sign}{limit}"));
         qp.append_pair("showResumeKey", "true");
         if let Some(key) = resume_key.filter(|s| !s.is_empty()) {
             qp.append_pair("resumeKey", key);

@@ -1099,14 +1099,11 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
             Box::new(move || report::hreflang_csv_to(file("hreflang.csv")?, rows).map(drop)),
         ));
     }
+    let mut left_out = false;
     let exports_filter = match exports_filter {
         Some(set) => Some(set),
         None if list_mode && crawl.pages.len() > 5_000 && format != Format::Ndjson => {
-            if !quiet {
-                eprintln!(
-                    "Note: list mode over 5,000 URLs leaves out inlinks, outlinks and images by default; pass --exports all to include them."
-                );
-            }
+            left_out = true;
             let mut set: std::collections::HashSet<String> =
                 VALID_EXPORTS.iter().map(|s| (*s).to_string()).collect();
             set.remove("inlinks");
@@ -1204,6 +1201,11 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
         println!("{}", crate::ai_search::summary(r));
     }
     println!("Reports written to {}", out.display());
+    if left_out {
+        println!(
+            "Left out: inlinks.csv, outlinks.csv and images.csv (a list of over 5,000 URLs). Pass --exports all to write them."
+        );
+    }
     let failed_new = gate.run(&crawl, &audit, &out)?;
 
     let failed_level = fail_on.is_some_and(|lvl| {
