@@ -3816,6 +3816,7 @@ dependencies = [
  "flate2",
  "hickory-resolver",
  "image",
+ "libc",
  "regex",
  "reqwest",
  "rfd",

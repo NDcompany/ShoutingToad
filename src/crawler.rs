@@ -528,6 +528,7 @@ pub(crate) fn check_replay_flags(list_mode: bool, cfg: &Config) -> Result<(), St
 /// Start a crawl. `list_mode` audits exactly the given URLs without following links.
 pub fn start(seeds: Vec<String>, list_mode: bool, mut cfg: Config) -> Result<Handle, String> {
     check_replay_flags(list_mode, &cfg)?;
+    crate::net::raise_open_file_limit();
     let has_store = !cfg.from_store.trim().is_empty();
     let has_wayback = !cfg.wayback.trim().is_empty();
     let has_warc = !cfg.warc.trim().is_empty();
@@ -635,6 +636,8 @@ pub fn start(seeds: Vec<String>, list_mode: bool, mut cfg: Config) -> Result<Han
             .timeout(Duration::from_secs(cfg.timeout_secs.max(1)))
             .connect_timeout(Duration::from_secs(cfg.timeout_secs.clamp(1, 15)))
             .pool_max_idle_per_host(cfg.threads.max(1))
+            // a list crawl rarely returns to a host: the default 90 s piles up open files
+            .pool_idle_timeout(Duration::from_secs(15))
             .tls_info(true)
             .dns_resolver(resolver.clone())
             .build()
