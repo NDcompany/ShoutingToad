@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.2.0
+
+Long lists finish without false errors, and a crawl can now be joined to search and traffic data. 477 checks.
 
 ### Added
 
@@ -10,6 +12,7 @@
 
 - Long lists on Linux and macOS no longer run out of open files. A connection to every recent site stayed open for 90 seconds; past the system's limit (often 1,024, or 256 on macOS) every later URL failed at once with "Invalid argument (os error 22)" or "Too many open files", or was reported as a domain that does not exist. Idle connections now close after 15 seconds, ShoutingToad raises its own limit, and a lookup that fails for this reason never counts as a dead domain. In older versions, run `ulimit -n 10240` first.
 - URLs that failed because of the computer running the crawl (its network or DNS) no longer count as broken links or "Connection Failed" issues. They have their own check, "Failed on Our Side, Not Checked", and their status says so and names the address tried.
+- Stopping a crawl while the browser for JavaScript rendering is still starting now closes that browser before the crawl reports that it has finished. On macOS it could stay open if ShoutingToad was closed right after.
 - The DNS library (hickory-resolver, now 0.26) and serde_json are updated past their published security advisories. The one that applied to ShoutingToad: with `--dns`, `--doh` or `--dns-records`, a malformed DNS reply could make it reserve far more memory than the reply needs.
 
 ## 1.1.1
