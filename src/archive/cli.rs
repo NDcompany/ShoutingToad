@@ -24,7 +24,8 @@ USAGE:
 
 OPTIONS:
     --dir <DIR>             Output folder (default: wayback-<host> in the current folder)
-    --exact                 Same as --match exact
+    --exact                 Only this page: its newest capture, saved under http, https or www
+                            (same as --match exact)
     --subdomains            Same as --match domain (include subdomains; conflicts with --exact)
     --match <MODE>          exact, prefix (default), host or domain
     --from <TS>             Start timestamp (1 to 14 digits, inclusive)

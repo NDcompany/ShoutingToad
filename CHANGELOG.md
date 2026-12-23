@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `wayback download --exact` downloads one capture of the page you asked for: the newest in the range, whether the archive saved it under http, https or www. It used to treat every spelling as a separate page, so with `--limit 1` it could pick an address such as `http://user@example.com/` and fail. It now reads only the newest rows of the index instead of all of them (example.com, one year: 1 request instead of 13).
+
 ## 1.2.0
 
 Long lists finish without false errors, and a crawl can now be joined to search and traffic data. 477 checks.

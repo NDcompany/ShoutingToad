@@ -38,6 +38,8 @@ const INDEX_FILE: &str = "index.csv";
 const RUN_FILE: &str = "run.json";
 const CAPTURE_LIMIT: usize = 100 * 1024 * 1024;
 const CDX_PAGE_SIZE: usize = 5000;
+/// Rows read first when only one page's newest capture is wanted.
+const NEWEST_ROWS: usize = 500;
 const DEFAULT_REQUISITES_MAX: usize = 5000;
 const MISMATCH_MSG: &str =
     "This folder holds a download with other settings. Use --reset to start again, or choose another --dir.";
@@ -539,16 +541,20 @@ fn run_dry(
     let q = build_query(opts, None);
     let mut rows = Vec::new();
     let mut page_num = 0usize;
-    cdx.query(&q, &mut |page| {
-        page_num += 1;
-        for c in page {
-            if matches_filters(opts, &c.original) {
-                rows.push(c.clone());
+    if let Some(newest) = newest_rows(opts, &cdx)? {
+        rows = newest;
+    } else {
+        cdx.query(&q, &mut |page| {
+            page_num += 1;
+            for c in page {
+                if matches_filters(opts, &c.original) {
+                    rows.push(c.clone());
+                }
             }
-        }
-        progress(&format!("CDX page {page_num}, {} rows matched", rows.len()));
-        true
-    })?;
+            progress(&format!("CDX page {page_num}, {} rows matched", rows.len()));
+            true
+        })?;
+    }
     let listed = rows.len();
     let selected = select_captures(opts, rows);
     let selected_count = selected.len();
@@ -599,6 +605,48 @@ fn build_query(opts: &DownloadOptions, resume_key: Option<String>) -> CdxQuery {
     q
 }
 
+/// `--exact` without `--all-timestamps` wants one capture of one page. The archive files http,
+/// https, www, ports and logins (`user@host`) under that same page.
+fn one_page(opts: &DownloadOptions) -> bool {
+    opts.match_type == MatchType::Exact && !opts.all_timestamps
+}
+
+fn has_login(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| !u.username().is_empty() || u.password().is_some())
+}
+
+/// For one page, the newest rows are enough: a popular homepage has tens of thousands a year.
+/// `None` when they do not settle it (every one filtered out) and the full listing is needed.
+fn newest_rows(
+    opts: &DownloadOptions,
+    cdx: &CdxClient,
+) -> Result<Option<Vec<Capture>>, DownloadError> {
+    if !one_page(opts) {
+        return Ok(None);
+    }
+    let mut q = build_query(opts, None);
+    q.newest = true;
+    q.page_size = NEWEST_ROWS;
+    q.max_rows = Some(NEWEST_ROWS);
+    let mut rows = cdx.captures(&q).map_err(DownloadError::Archive)?;
+    let all = rows.len() < NEWEST_ROWS;
+    rows.retain(|c| matches_filters(opts, &c.original));
+    Ok((all || !rows.is_empty()).then_some(rows))
+}
+
+fn capture_line(c: &Capture) -> String {
+    let status = c.status.map(|s| s.to_string()).unwrap_or_default();
+    let length = c.length.map(|n| n.to_string()).unwrap_or_default();
+    csv_row(&[
+        &c.timestamp,
+        &c.original,
+        &c.mimetype,
+        &status,
+        &c.digest,
+        &length,
+    ])
+}
+
 fn matches_filters(opts: &DownloadOptions, original: &str) -> bool {
     if !opts.only.is_empty() && !opts.only.iter().any(|re| re.is_match(original)) {
         return false;
@@ -606,7 +654,7 @@ fn matches_filters(opts: &DownloadOptions, original: &str) -> bool {
     if opts.exclude.iter().any(|re| re.is_match(original)) {
         return false;
     }
-    true
+    !one_page(opts) || !has_login(original) || has_login(&opts.url)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -637,6 +685,18 @@ fn list_into_csv(
             })?;
     }
 
+    if state.cdx_resume_key.is_none() {
+        if let Some(rows) = newest_rows(opts, &cdx)? {
+            let text: String = rows.iter().map(capture_line).collect();
+            file.write_all(text.as_bytes()).map_err(|e| {
+                DownloadError::Io(format!("could not write {}: {e}", captures_path.display()))
+            })?;
+            progress(&format!("CDX: newest {} rows", rows.len()));
+            state.listing_done = true;
+            return save_state(state_path, state);
+        }
+    }
+
     let mut page_num = 0usize;
     let mut kept = 0usize;
     let mut callback_err: Option<DownloadError> = None;
@@ -648,17 +708,7 @@ fn list_into_csv(
                 continue;
             }
             kept += 1;
-            let status = c.status.map(|s| s.to_string()).unwrap_or_default();
-            let length = c.length.map(|n| n.to_string()).unwrap_or_default();
-            let line = csv_row(&[
-                &c.timestamp,
-                &c.original,
-                &c.mimetype,
-                &status,
-                &c.digest,
-                &length,
-            ]);
-            if let Err(e) = file.write_all(line.as_bytes()) {
+            if let Err(e) = file.write_all(capture_line(c).as_bytes()) {
                 callback_err = Some(DownloadError::Io(format!(
                     "could not write {}: {e}",
                     captures_path.display()
@@ -714,6 +764,12 @@ fn select_captures(opts: &DownloadOptions, rows: Vec<Capture>) -> Vec<Capture> {
     } else {
         newest_per_url(&rows)
     };
+    if one_page(opts) {
+        let newest = selected
+            .into_iter()
+            .max_by(|a, b| a.timestamp.cmp(&b.timestamp));
+        selected = newest.into_iter().collect();
+    }
     selected.sort_by(|a, b| {
         a.original
             .cmp(&b.original)
@@ -1805,6 +1861,47 @@ mod tests {
             dir,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn exact_takes_one_capture_and_reads_only_the_newest_rows() {
+        // The same page under four spellings; the login one is newest and must not win.
+        let cdx = r#"[
+            ["urlkey","timestamp","original","mimetype","statuscode","digest","length"],
+            ["com,example)/","20230101000000","http://a.example.com/","text/html","200","D1","10"],
+            ["com,example)/","20231230000000","https://example.com/","text/html","200","D2","10"],
+            ["com,example)/","20231229000000","http://www.example.com/","text/html","200","D3","10"],
+            ["com,example)/","20231231000000","http://me@example.com/","text/html","200","D4","10"],
+            [],
+            ["MORE"]
+        ]"#;
+        let (base, reqs, handle) = start_mock(vec![MockRoute::json(cdx), MockRoute::html("home")]);
+        let dir = test_dir("exact_one");
+        let mut opts = base_opts("https://example.com/", dir.clone());
+        opts.match_type = MatchType::Exact;
+        opts.from = Some("2023".into());
+        opts.at = Some("2023".into());
+        opts.limit = Some(1);
+        let summary = run(
+            &opts,
+            archive_client("ShoutingToad-Test/1.0", 5),
+            fast_pacers(),
+            Arc::new(AtomicBool::new(false)),
+            &base,
+            &|_| {},
+        )
+        .unwrap();
+        handle.join().unwrap();
+        assert_eq!((summary.downloaded, summary.failed), (1, 0));
+        let log = reqs.lock().unwrap();
+        assert_eq!(log.len(), 2, "{log:?}");
+        assert!(log[0].contains("limit=-500"), "{}", log[0]);
+        assert!(
+            log[1].contains("/web/20231230000000id_/https://example.com/"),
+            "{}",
+            log[1]
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
