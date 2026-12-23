@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **`page-data`** joins page exports from Search Console, GA4 and Bing Webmaster Tools to a saved crawl: one row per page with its status, issues, clicks, position and sessions, most clicks first. It also lists pages that get traffic but that the crawl did not find. It only reads the files; no account or API key is needed.
+
 ### Fixed
 
 - URLs that failed because of the computer running the crawl (its network or DNS) no longer count as broken links or "Connection Failed" issues. They have their own check, "Failed on Our Side, Not Checked", and their status says so and names the address tried.

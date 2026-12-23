@@ -40,6 +40,9 @@ const USAGE_SAMPLE: &str =
 const USAGE_EXPORT_BUNDLES: &str =
     "    shouting-toad export-bundles <CRAWL> --out <DIR> [--max-text-chars N]
                                           Write one compact JSON bundle per HTML page from a saved crawl";
+const USAGE_PAGE_DATA: &str =
+    "    shouting-toad page-data <CRAWL> [--gsc CSV] [--ga4 CSV] [--bing CSV] [--out FILE]
+                                          Join search and traffic exports to the pages of a saved crawl";
 const USAGE_SCAN: &str =
     "    shouting-toad scan <URL> [--pages 3] [--json] [--timeout S] [--user-agent UA]
                                           Scan a homepage and up to 9 key pages without writing report files";
@@ -216,6 +219,9 @@ fn help_text(cmd: Option<&str>) -> String {
         Some("sample") => format!(
             "USAGE:\n{USAGE_SAMPLE}\n\nOPTIONS:\n{OPT_SAMPLE}\n\nOUTPUT FILES:\n{OUT_SAMPLE}\n\n{EXIT_CODES}"
         ),
+        Some("page-data") => format!(
+            "USAGE:\n{USAGE_PAGE_DATA}\n\nOPTIONS:\n    --gsc <CSV>             Search Console export: Performance, Export, then Pages.csv\n    --ga4 <CSV>             GA4 export with a page or landing page column and sessions (or views)\n    --bing <CSV>            Bing Webmaster Tools page export with clicks and impressions\n    --out <FILE>            Output CSV file (default: stdout)\n\nOUTPUT:\n    One row per page, most clicks first: URL, status, indexability, number of high, medium\n    and low priority Issues, the top 3 issues, then clicks, impressions, CTR, position,\n    sessions, Bing clicks and Bing impressions. Pages in an export that the crawl did not\n    find say \"no\" under In Crawl; indexable pages without any data are listed too.\n    Nothing is sent anywhere: it only reads the files.\n\n{EXIT_CODES}\n\nEXAMPLES:\n    Which pages with traffic have problems:\n        shouting-toad page-data out/crawl.shoutingtoad --gsc Pages.csv --out page-data.csv"
+        ),
         Some("export-bundles") => format!(
             "USAGE:\n{USAGE_EXPORT_BUNDLES}\n\nOPTIONS:\n    --out <DIR>             Output folder for bundle JSON files (required)\n    --max-text-chars <N>    Maximum characters of visible text per bundle (default: 20000)\n\nOUTPUT FILES:\n    DIR/<n>-<slug>.json     One compact JSON bundle per internal 200 HTML page\n    DIR/index.json          Summary array of {{ file, url, title, issues }}\n\n{EXIT_CODES}\n\nEXAMPLES:\n    Export bundles from a saved crawl:\n        shouting-toad export-bundles out/crawl.shoutingtoad --out bundles/"
         ),
@@ -231,7 +237,7 @@ fn help_text(cmd: Option<&str>) -> String {
             "USAGE:\n{USAGE_WAYBACK}\n\nOPTIONS:\n    --match <MODE>          exact (default), prefix, host or domain\n    --from <TS>             Start timestamp (1 to 14 digits, inclusive)\n    --to <TS>               End timestamp (1 to 14 digits, inclusive)\n    --all                   Include all HTTP statuses, not only 200\n    --changes-only          Drop consecutive captures with the same digest\n    --newest                Keep only the newest capture per URL\n    --at <TS>               Keep the newest capture at or before TS per URL\n    --limit <N>             Stop after N captures\n    --page-size <N>         Rows per CDX request (default: 5000)\n    --json                  Write JSON lines instead of CSV\n    --out <FILE>            Output file (default: stdout)\n    --cdx-rate <N>          CDX requests per minute (default: 20, ceiling: 40)\n    --resume-key <KEY>      Resume from a previous CDX resume key\n    --quiet, -q             Do not print progress lines to stderr\n\nOUTPUT:\n    CSV columns (default): timestamp,original,mimetype,status,digest,length,archive_url\n    --json: one JSON object per line with the same field names\n\nPACING:\n    Sends one request at a time (one reader at a time), at 20 requests per\n    minute by default. Pauses on HTTP 429 and stops with exit code 4 after 3\n    consecutive 429 responses.\n    Requesting a full site or domain list is only for sites you may ask about.\n\n{EXIT_CODES}"
         ),
         _ => format!(
-            "{HEADER}\n\nUSAGE:\n{USAGE_DESKTOP}\n{USAGE_CRAWL}\n{USAGE_LIST}\n{USAGE_COMPARE}\n{USAGE_MIGRATE}\n{USAGE_VALIDATE}\n{USAGE_REEXTRACT}\n{USAGE_SAMPLE}\n{USAGE_EXPORT_BUNDLES}\n{USAGE_SCAN}\n{USAGE_CHECKS}\n{USAGE_RULES}\n{USAGE_WAYBACK}\n{USAGE_META}\n\nOPTIONS:\n{opts}\n{OPT_LIST}\n\n{OPT_COMPARE_NOTE}\n\nOUTPUT FILES:\n{OUT_CRAWL}\n{OUT_COMPARE}\n{OUT_MIGRATE}\n{OUT_VALIDATE}\n{OUT_REEXTRACT}\n{OUT_SAMPLE}\n\n{EXIT_CODES}\n\n{EXAMPLES}"
+            "{HEADER}\n\nUSAGE:\n{USAGE_DESKTOP}\n{USAGE_CRAWL}\n{USAGE_LIST}\n{USAGE_COMPARE}\n{USAGE_MIGRATE}\n{USAGE_VALIDATE}\n{USAGE_REEXTRACT}\n{USAGE_SAMPLE}\n{USAGE_EXPORT_BUNDLES}\n{USAGE_PAGE_DATA}\n{USAGE_SCAN}\n{USAGE_CHECKS}\n{USAGE_RULES}\n{USAGE_WAYBACK}\n{USAGE_META}\n\nOPTIONS:\n{opts}\n{OPT_LIST}\n\n{OPT_COMPARE_NOTE}\n\nOUTPUT FILES:\n{OUT_CRAWL}\n{OUT_COMPARE}\n{OUT_MIGRATE}\n{OUT_VALIDATE}\n{OUT_REEXTRACT}\n{OUT_SAMPLE}\n\n{EXIT_CODES}\n\n{EXAMPLES}"
         ),
     }
 }
@@ -249,7 +255,7 @@ pub fn run(args: Vec<String>) -> i32 {
         }
         Some(
             cmd @ ("crawl" | "list" | "compare" | "migrate" | "validate-redirects" | "reextract"
-            | "sample" | "export-bundles" | "scan" | "checks" | "rules"),
+            | "sample" | "export-bundles" | "page-data" | "scan" | "checks" | "rules"),
         ) if rest[1..].iter().any(|a| a == "--help" || a == "-h") => {
             println!("{}", help_text(Some(cmd)));
             0
@@ -294,7 +300,7 @@ pub fn run(args: Vec<String>) -> i32 {
         }
         Some(
             cmd @ ("crawl" | "list" | "compare" | "migrate" | "validate-redirects" | "reextract"
-            | "sample" | "export-bundles" | "scan"),
+            | "sample" | "export-bundles" | "page-data" | "scan"),
         ) => {
             let result = match cmd {
                 "compare" => compare::cli(&rest),
@@ -303,6 +309,7 @@ pub fn run(args: Vec<String>) -> i32 {
                 "reextract" => crate::htmlstore::reextract_cli(&rest),
                 "sample" => crate::sample::cli(&rest),
                 "export-bundles" => crate::bundles::export_bundles_cli(&rest),
+                "page-data" => crate::pagedata::cli(&rest),
                 "scan" => crate::bundles::scan_cli(&rest),
                 _ => crawl_cmd(&rest),
             };

@@ -21,6 +21,7 @@ pub mod htmlstore;
 pub mod migrate;
 pub mod model;
 pub mod net;
+pub mod pagedata;
 pub mod parse;
 pub mod render;
 pub mod report;

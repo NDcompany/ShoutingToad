@@ -3007,6 +3007,93 @@ fn export_bundles_writes_one_file_per_page() {
 }
 
 #[test]
+fn page_data_joins_exports_to_a_saved_crawl() {
+    let srv = Server::start(|b, _, _| {
+        let mut s = Site::new();
+        s.insert(
+            "/".into(),
+            Doc::good(b, "/", "Toad Home")
+                .body(r#"<a href="/about">About</a>"#)
+                .route(),
+        );
+        s.insert(
+            "/about".into(),
+            Doc::good(b, "/about", "About Toads").route(),
+        );
+        s
+    });
+    let dir = out_dir("page_data");
+    std::fs::create_dir_all(&dir).unwrap();
+    let crawl_out = dir.join("crawl");
+    let (code, stdout, stderr) = run(&[
+        "crawl",
+        &srv.url("/"),
+        "--out",
+        crawl_out.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+
+    let gsc = dir.join("Pages.csv");
+    std::fs::write(
+        &gsc,
+        format!(
+            "Top pages,Clicks,Impressions,CTR,Position\n{},12,400,3%,4.2\n{},5,50,10%,2\n",
+            srv.url("/"),
+            srv.url("/old-page")
+        ),
+    )
+    .unwrap();
+    let ga4 = dir.join("ga4.csv");
+    std::fs::write(
+        &ga4,
+        "# Pages\n\nLanding page,Sessions\n,31\n/,30\n/old-page,1\n",
+    )
+    .unwrap();
+    let crawl_file = crawl_out.join("crawl.shoutingtoad");
+    let out = dir.join("page-data.csv");
+    let (code, stdout, stderr) = run(&[
+        "page-data",
+        crawl_file.to_str().unwrap(),
+        "--gsc",
+        gsc.to_str().unwrap(),
+        "--ga4",
+        ga4.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("Wrote 3 rows to") && stderr.contains("not in the crawl: 1)"),
+        "{stderr}"
+    );
+    let csv = std::fs::read_to_string(&out).unwrap();
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines.len(), 4, "{csv}");
+    assert!(lines[0].starts_with("URL,In Crawl,Status,"), "{csv}");
+    assert!(
+        lines[1].starts_with(&format!("{},yes,200,Indexable,", srv.url("/")))
+            && lines[1].contains(",Security: HTTP URLs")
+            && lines[1].ends_with(",12,400,3,4.2,30,,"),
+        "{csv}"
+    );
+    assert_eq!(
+        lines[2],
+        format!("{},no,,,,,,,5,50,10,2,1,,", srv.url("/old-page"))
+    );
+    assert!(
+        lines[3].starts_with(&format!("{},yes,200,", srv.url("/about")))
+            && lines[3].ends_with(",,,,,,,"),
+        "{csv}"
+    );
+
+    let (code, _, stderr) = run(&["page-data", crawl_file.to_str().unwrap()]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("needs at least one export"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn export_bundles_skips_non_html() {
     let srv = Server::start(|b, _, _| {
         let mut s = Site::new();

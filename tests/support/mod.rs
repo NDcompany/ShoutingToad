@@ -512,7 +512,8 @@ pub fn crawl(seeds: &[String], list_mode: bool, cfg: Config) -> Crawl {
         start_url: crawler::normalize_url(&seeds[0]).unwrap().to_string(),
         ..Default::default()
     };
-    let deadline = Instant::now() + Duration::from_secs(50);
+    // Only catches a hang: with rendering, a cold browser start alone may take 30 s.
+    let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         match handle
