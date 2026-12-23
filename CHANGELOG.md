@@ -5,6 +5,7 @@
 ### Fixed
 
 - `wayback download --exact` downloads one capture of the page you asked for: the newest in the range, whether the archive saved it under http, https or www. It used to treat every spelling as a separate page, so with `--limit 1` it could pick an address such as `http://user@example.com/` and fail. It now reads only the newest rows of the index instead of all of them (example.com, one year: 1 request instead of 13).
+- A list of over 5,000 URLs leaves out inlinks.csv, outlinks.csv and images.csv unless you pass `--exports all`. The last lines of the output now say so, also with `--quiet`; the note used to be lost among the progress lines.
 
 ## 1.2.0
 
