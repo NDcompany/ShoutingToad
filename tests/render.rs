@@ -97,6 +97,14 @@ console.error('fixture boom');
         html("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"900\" height=\"60\"/>")
             .set("Content-Type", "image/svg+xml"),
     );
+    // ...a page that scrolls inside a box...
+    s.insert(
+        "/inner-scroll".into(),
+        page(
+            "<div style=\"height:100vh;overflow:auto\"><h1 style=\"margin:0\">Box</h1><div style=\"height:5000px\">Tall</div></div>",
+            &format!("<title>Page with its own scroll box</title><link rel=\"canonical\" href=\"{base}/inner-scroll\"><style>body{{margin:0;height:100vh;overflow:hidden}}</style>"),
+        ),
+    );
     // ...and the same things done in ways that are fine.
     s.insert(
         "/phone-ok".into(),
@@ -144,16 +152,25 @@ fn renders_js_site_compares_raw_and_rendered_and_cleans_up() {
         return;
     }
     let srv = Server::start(|base, _, _| site(base));
+    let shots = std::env::temp_dir().join(format!("st-shots-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&shots);
     let cfg = shouting_toad::crawler::Config {
         render: true,
         render_tabs: 2,
-        phone: true,
+        screenshots: shots.display().to_string(),
         threads: 4,
         timeout_secs: 5,
         check_external: false,
         ..config()
     };
-    let seeds = ["/", "/phone-bad", "/phone-ok", "/phone-image"].map(|p| srv.url(p));
+    let seeds = [
+        "/",
+        "/phone-bad",
+        "/phone-ok",
+        "/phone-image",
+        "/inner-scroll",
+    ]
+    .map(|p| srv.url(p));
     let a = Audited::new(crawl(&seeds, false, cfg.clone()), &srv.base);
     assert_eq!(render::live_browsers(), 0, "browser left running");
     assert_eq!(profile_dirs(), 0, "browser profile left behind");
@@ -255,6 +272,23 @@ fn renders_js_site_compares_raw_and_rendered_and_cleans_up() {
     assert!(a.page("/good").rendered.as_ref().unwrap().focus_tested >= 1);
     a.finish();
 
+    // every page has a desktop and a phone picture, as tall as the page (up to 12,000 px)
+    let index = std::fs::read_to_string(shots.join("index.csv")).unwrap();
+    // the second page scrolls inside a box, not as a whole
+    for (page, heights) in [
+        ("/phone-image", 9000..=12_000),
+        ("/inner-scroll", 5000..=5100),
+    ] {
+        let row = index.lines().find(|l| l.contains(page)).unwrap();
+        for (file, width) in row.split(',').skip(2).zip([1366, 390]) {
+            let jpg = std::fs::read(shots.join(file)).unwrap();
+            let (w, h) = jpeg_size(&jpg);
+            assert_eq!(w, width, "{row}");
+            assert!(heights.contains(&h), "{row}: {h} px tall");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&shots);
+
     // reports carry the comparison
     let report = shouting_toad::report::html_report(&a.crawl, &a.audit, "", "");
     assert!(report.contains("raw HTML vs rendered"));
@@ -325,6 +359,17 @@ fn renders_js_site_compares_raw_and_rendered_and_cleans_up() {
         0,
         "browser left running after an early stop"
     );
+}
+
+/// Width and height from a JPEG's start-of-frame marker.
+fn jpeg_size(b: &[u8]) -> (usize, usize) {
+    assert_eq!(b[..2], [0xFF, 0xD8], "not a JPEG");
+    let word = |i: usize| usize::from(b[i]) << 8 | usize::from(b[i + 1]);
+    let mut i = 2;
+    while !matches!(b[i + 1], 0xC0..=0xC2) {
+        i += 2 + word(i + 2);
+    }
+    (word(i + 7), word(i + 5))
 }
 
 const PHONE: [&str; 3] = [

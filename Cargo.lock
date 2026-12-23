@@ -3807,6 +3807,7 @@ name = "shouting-toad"
 version = "1.2.0"
 dependencies = [
  "aho-corasick",
+ "base64 0.22.1",
  "brotli-decompressor",
  "chrono",
  "eframe",

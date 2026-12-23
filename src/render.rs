@@ -539,7 +539,61 @@ pub struct Pool {
     closed: AtomicBool,
     user_agent: String,
     phone: bool,
+    shots: Option<Shots>,
     timeout: Duration,
+}
+
+/// `--screenshots`: `DIR/ab/<sha256 of the URL>-desktop.jpg` and `-phone.jpg`, plus `index.csv`.
+struct Shots {
+    dir: PathBuf,
+    index: Mutex<std::fs::File>,
+}
+
+impl Shots {
+    /// Adds to an index that is already there, so a resumed crawl keeps its earlier rows.
+    fn open(dir: &str) -> std::io::Result<Shots> {
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir)?;
+        let mut index = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("index.csv"))?;
+        if index.metadata()?.len() == 0 {
+            index.write_all(b"url,final_url,desktop,phone\n")?;
+        }
+        Ok(Shots {
+            dir,
+            index: Mutex::new(index),
+        })
+    }
+
+    /// A picture that could not be taken leaves its column empty.
+    fn save(&self, url: &str, snap: &Snapshot) -> std::io::Result<()> {
+        use sha2::{Digest, Sha256};
+        let sha: String = Sha256::digest(url.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        std::fs::create_dir_all(self.dir.join(&sha[..2]))?;
+        let file = |jpg: &Option<Vec<u8>>, name: &str| -> std::io::Result<String> {
+            let Some(jpg) = jpg else {
+                return Ok(String::new());
+            };
+            let rel = format!("{}/{sha}-{name}.jpg", &sha[..2]);
+            std::fs::write(self.dir.join(&rel), jpg)?;
+            Ok(rel)
+        };
+        let row = crate::report::csv_row(&[
+            url,
+            &snap.final_url,
+            &file(&snap.desktop_jpg, "desktop")?,
+            &file(&snap.phone_jpg, "phone")?,
+        ]);
+        self.index
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write_all(row.as_bytes())
+    }
 }
 
 impl Pool {
@@ -550,8 +604,18 @@ impl Pool {
         user_agent: &str,
         timeout_secs: u64,
         phone: bool,
+        screenshots: &str,
         stop: &AtomicBool,
     ) -> Result<Pool, String> {
+        let shots = match screenshots {
+            "" => None,
+            dir => Some(Shots::open(dir).map_err(|e| {
+                format!(
+                    "Could not open --screenshots folder {dir}: {e}. JavaScript rendering is off."
+                )
+            })?),
+        };
+        let phone = phone || shots.is_some();
         let exe = find_browser(explicit)?;
         static N: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -654,6 +718,7 @@ impl Pool {
             closed: AtomicBool::new(false),
             user_agent: user_agent.to_string(),
             phone,
+            shots,
             timeout: Duration::from_secs(timeout_secs.max(5)),
         };
         // From here on, dropping `pool` on an error kills the browser.
@@ -744,6 +809,15 @@ impl Pool {
             d,
             stop,
         )?;
+        if self.shots.is_some() {
+            // Sites that fade their sections in on scrolling then show them at once.
+            t.call(
+                "Emulation.setEmulatedMedia",
+                json!({"features": [{"name": "prefers-reduced-motion", "value": "reduce"}]}),
+                d,
+                stop,
+            )?;
+        }
         if !self.user_agent.is_empty() {
             t.call(
                 "Emulation.setUserAgentOverride",
@@ -812,12 +886,22 @@ impl Pool {
                 Vec::new(),
             );
         };
-        let res = render_in(&mut tab, url, self.timeout, self.phone, stop);
+        let res = render_in(
+            &mut tab,
+            url,
+            self.timeout,
+            self.phone,
+            self.shots.is_some(),
+            stop,
+        );
         let healthy = res.as_ref().map(|s| !s.timed_out).unwrap_or(false) && !tab.crashed;
         let errors = std::mem::take(&mut tab.errors);
         self.release(tab, healthy, stop);
         match res {
             Ok(snap) => {
+                if let Some(Err(e)) = self.shots.as_ref().map(|s| s.save(url, &snap)) {
+                    eprintln!("warning: could not save the screenshots of {url}: {e}");
+                }
                 let (mut r, links) = summarize(raw, &snap, url);
                 r.js_errors = errors;
                 r.render_ms = t0.elapsed().as_millis() as u64;
@@ -1023,6 +1107,8 @@ struct Snapshot {
     timed_out: bool,
     a11y: Option<A11yRaw>,
     phone: Option<Phone>,
+    desktop_jpg: Option<Vec<u8>>,
+    phone_jpg: Option<Vec<u8>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1051,6 +1137,7 @@ fn render_in(
     url: &str,
     timeout: Duration,
     phone: bool,
+    shots: bool,
     stop: &AtomicBool,
 ) -> Result<Snapshot, String> {
     let start = Instant::now();
@@ -1121,12 +1208,19 @@ fn render_in(
             return Err(e.clone());
         }
     }
-    let phone = match phone.then(|| phone_probe(tab, stop)) {
+    let desktop_jpg = match shots.then(|| capture(tab, 1366, stop)) {
+        Some(Err(e)) if e == STOPPED => return Err(e),
+        r => r.and_then(Result::ok),
+    };
+    let mut phone_jpg = None;
+    let phone = match phone.then(|| phone_probe(tab, shots.then_some(&mut phone_jpg), stop)) {
         Some(Err(e)) if e == STOPPED => return Err(e),
         r => r.and_then(Result::ok).flatten(),
     };
     Ok(Snapshot {
         phone,
+        desktop_jpg,
+        phone_jpg,
         final_url: s["url"].as_str().unwrap_or(url).to_string(),
         html: s["html"].as_str().unwrap_or("").to_string(),
         timed_out,
@@ -1134,8 +1228,138 @@ fn render_in(
     })
 }
 
+/// Wait until the page's pictures have arrived, for up to 3 s.
+fn load_images(tab: &mut Tab, deadline: Instant, stop: &AtomicBool) -> Result<(), String> {
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until
+        && tab.eval(IMAGES_JS, false, deadline, stop)?.as_bool() == Some(false)
+    {
+        let slice = Instant::now() + Duration::from_millis(200);
+        tab.pump(slice, stop, |_| false)?;
+    }
+    Ok(())
+}
+
+/// Some pages scroll inside a box and not as a whole. Let the largest such box, and all it sits
+/// in, grow to its full height, so that the picture shows more than one screen.
+const UNROLL_JS: &str = r#"(() => {
+  if (document.documentElement.scrollHeight > innerHeight + 50) return;
+  let box = null;
+  for (const e of document.querySelectorAll('body, body *')) {
+    if (e.scrollHeight > e.clientHeight + 50 && e.scrollHeight > (box ? box.scrollHeight : 0)
+        && e.clientWidth >= innerWidth / 2 && e.clientHeight >= innerHeight / 2
+        && /auto|scroll/.test(getComputedStyle(e).overflowY)) box = e;
+  }
+  if (!box) return;
+  // A style sheet, as scripts that manage the box would overwrite inline styles.
+  const css = globalThis.__stCss ||= new CSSStyleSheet();
+  css.replaceSync(`[data-st-box] { height: auto !important; max-height: none !important; overflow: visible !important }
+    [data-st-box=moved] { position: relative !important; inset: auto !important }`);
+  if (!document.adoptedStyleSheets.includes(css)) document.adoptedStyleSheets.push(css);
+  for (let e = box; e; e = e.parentElement)
+    e.setAttribute('data-st-box', /fixed|absolute/.test(getComputedStyle(e).position) ? 'moved' : '');
+})()"#;
+
+/// Puts back what `UNROLL_JS` changed.
+const REROLL_JS: &str = r#"(() => {
+  document.adoptedStyleSheets = document.adoptedStyleSheets.filter(s => s !== globalThis.__stCss);
+  document.querySelectorAll('[data-st-box]').forEach(e => e.removeAttribute('data-st-box'));
+})()"#;
+
+/// The page from top to bottom as a JPEG, `width` pixels wide and at most 12,000 tall. Scrolls
+/// through it first: many pages show their sections only once they are reached.
+fn capture(tab: &mut Tab, width: u32, stop: &AtomicBool) -> Result<Vec<u8>, String> {
+    use base64::Engine;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let measure = |tab: &mut Tab| -> Result<f64, String> {
+        let js = "Math.max(innerHeight, document.documentElement.scrollHeight)";
+        let h = tab.eval(js, false, deadline, stop)?;
+        Ok(h.as_f64().unwrap_or(900.0))
+    };
+    let scripts = |tab: &mut Tab, on: bool| {
+        let off = json!({"value": !on});
+        tab.call(
+            "Emulation.setScriptExecutionDisabled",
+            off,
+            deadline + Duration::from_secs(5),
+            stop,
+        )
+    };
+    let mut tallest = measure(tab)?;
+    let mut jpg = String::new();
+    // Some sites swap their content, or move it into a scroll box, a moment after loading. Go
+    // again if the height changed around the picture, or most of the height seen before is gone.
+    // Of several pictures the largest file wins: one taken during a change is mostly empty.
+    for attempt in 0..5 {
+        for _ in 0..40 {
+            tab.eval(UNROLL_JS, false, deadline, stop)?;
+            let more = tab.eval(
+                "scrollBy({top: innerHeight * 0.6, behavior: 'instant'}); scrollY + innerHeight + 2 < document.documentElement.scrollHeight",
+                false,
+                deadline,
+                stop,
+            )?;
+            let slice = Instant::now() + Duration::from_millis(80);
+            tab.pump(slice, stop, |_| false)?;
+            if more != true {
+                break;
+            }
+        }
+        load_images(tab, deadline, stop)?;
+        // 'instant': a page with smooth scrolling would still be moving when the picture is taken.
+        let to_top =
+            "document.activeElement?.blur(); scrollTo({top: 0, left: 0, behavior: 'instant'})";
+        tab.eval(to_top, false, deadline, stop)?;
+        let height = measure(tab)?;
+        tallest = height.max(tallest);
+        // Headers that react to scrolling need a moment to go back, too.
+        let slice = Instant::now() + Duration::from_millis(300);
+        tab.pump(slice, stop, |_| false)?;
+        // A page of one screen is rare, and what a page looks like while it rebuilds itself.
+        let one_screen = height < 900.0 && attempt < 2;
+        if one_screen || height * 2.0 < tallest || (measure(tab)? - height).abs() > 50.0 {
+            let slice = Instant::now() + Duration::from_millis(300);
+            tab.pump(slice, stop, |_| false)?;
+            continue;
+        }
+        // Chrome enlarges the window for the picture, and some sites rebuild themselves then.
+        // With scripts paused they cannot.
+        scripts(tab, false)?;
+        let shot = tab.call(
+            "Page.captureScreenshot",
+            json!({
+                "format": "jpeg", "quality": 70, "captureBeyondViewport": true,
+                "clip": {"x": 0, "y": 0, "width": width, "height": height.min(12_000.0), "scale": 1}
+            }),
+            deadline,
+            stop,
+        );
+        scripts(tab, true)?;
+        let shot = shot?;
+        if let Some(data) = shot["data"].as_str().filter(|d| d.len() > jpg.len()) {
+            jpg = data.to_string();
+        }
+        let slice = Instant::now() + Duration::from_millis(300);
+        tab.pump(slice, stop, |_| false)?;
+        if (measure(tab)? - height).abs() <= 50.0 {
+            break;
+        }
+    }
+    tab.eval(REROLL_JS, false, deadline, stop)?;
+    if jpg.is_empty() {
+        return Err("The page kept changing".into());
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(jpg)
+        .map_err(|e| e.to_string())
+}
+
 /// Lay the page out at phone width and measure it. The tab always goes back to its own size.
-fn phone_probe(tab: &mut Tab, stop: &AtomicBool) -> Result<Option<Phone>, String> {
+fn phone_probe(
+    tab: &mut Tab,
+    jpg: Option<&mut Option<Vec<u8>>>,
+    stop: &AtomicBool,
+) -> Result<Option<Phone>, String> {
     let deadline = Instant::now() + Duration::from_secs(10);
     // Errors that only the resize causes are not the page's own.
     let errors = tab.errors.len();
@@ -1150,19 +1374,16 @@ fn phone_probe(tab: &mut Tab, stop: &AtomicBool) -> Result<Option<Phone>, String
     let mut measure = |ms: u64| -> Result<Option<Phone>, String> {
         let settled = Instant::now() + Duration::from_millis(ms);
         tab.pump(settled, stop, |_| false)?;
-        let images_until = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < images_until
-            && tab.eval(IMAGES_JS, false, deadline, stop)?.as_bool() == Some(false)
-        {
-            let slice = Instant::now() + Duration::from_millis(200);
-            tab.pump(slice, stop, |_| false)?;
-        }
+        load_images(tab, deadline, stop)?;
         let v = tab.eval(PHONE_JS, false, deadline, stop)?;
         Ok(serde_json::from_value(v).unwrap_or_default())
     };
     let mut r = measure(250);
     if matches!(&r, Ok(Some(m)) if m.overflow_px > 0) {
         r = measure(1000);
+    }
+    if let Some(jpg) = jpg {
+        *jpg = capture(tab, 390, stop).ok();
     }
     tab.errors.truncate(errors);
     tab.call(
@@ -1506,7 +1727,7 @@ const CLICK_JS: &str = r#"(() => {
 })()"#;
 
 /// Load the pictures that wait for scrolling; true once all have arrived or failed.
-const IMAGES_JS: &str = "[...document.images].slice(0, 300).map(i => { if (i.loading === 'lazy') i.loading = 'eager'; return i.complete; }).every(Boolean)";
+const IMAGES_JS: &str = "[...document.images].slice(0, 300).map(i => { i.decoding = 'sync'; if (i.loading === 'lazy') i.loading = 'eager'; return i.complete; }).every(Boolean)";
 
 /// Phone layout: what makes the page scroll sideways, tap targets that fail WCAG 2.5.8 (24 by 24
 /// pixels, or enough room around them; links inside a sentence and browser-drawn checkboxes are
@@ -1750,6 +1971,8 @@ mod tests {
         );
         let snap = Snapshot {
             phone: None,
+            desktop_jpg: None,
+            phone_jpg: None,
             final_url: "https://e.com/".into(),
             html: r#"<title>JS</title><link rel=canonical href="https://e.com/x"><meta name=robots content=noindex><a href=/a>a</a><a href=/b>b</a><a href=/b>again</a>"#.into(),
             timed_out: false,
