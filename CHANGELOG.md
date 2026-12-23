@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.2.0
+
+Long lists finish without false errors, and a crawl can now be joined to search and traffic data. 477 checks.
 
 ### Added
 
