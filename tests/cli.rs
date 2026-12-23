@@ -3013,7 +3013,6 @@ fn page_data_joins_exports_to_a_saved_crawl() {
         s.insert(
             "/".into(),
             Doc::good(b, "/", "Toad Home")
-                .drop("<meta name=\"description\"")
                 .body(r#"<a href="/about">About</a>"#)
                 .route(),
         );
@@ -3074,6 +3073,7 @@ fn page_data_joins_exports_to_a_saved_crawl() {
     assert!(lines[0].starts_with("URL,In Crawl,Status,"), "{csv}");
     assert!(
         lines[1].starts_with(&format!("{},yes,200,Indexable,", srv.url("/")))
+            && lines[1].contains(",Security: HTTP URLs")
             && lines[1].ends_with(",12,400,3,4.2,30,,"),
         "{csv}"
     );

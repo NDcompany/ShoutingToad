@@ -380,7 +380,12 @@ fn page_cells(crawl: &Crawl, audit: &Audit, i: usize) -> [String; 7] {
             .count()
             .to_string()
     };
-    let top: Vec<&str> = issues.iter().take(3).map(|&c| &*cat[c].name).collect();
+    // many names only make sense with their category ("Page Titles: Duplicate")
+    let top: Vec<String> = issues
+        .iter()
+        .take(3)
+        .map(|&c| format!("{}: {}", cat[c].category, cat[c].name))
+        .collect();
     [
         "yes".to_string(),
         page.status.to_string(),
