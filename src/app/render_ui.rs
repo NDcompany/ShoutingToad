@@ -22,6 +22,10 @@ pub(super) fn settings(ui: &mut egui::Ui, c: &mut Config) {
             ui.label("Tabs");
             ui.add(egui::DragValue::new(&mut c.render_tabs).range(1..=16));
         });
+        ui.checkbox(
+            &mut c.phone,
+            "Also check each page on a phone screen (loads images, so it is slower)",
+        );
         match crate::render::find_browser(&c.browser_path) {
             Ok(p) => ui.label(
                 RichText::new(format!("Using {}", p.display()))
@@ -143,16 +147,7 @@ pub(super) fn rendered_tab(ui: &mut egui::Ui, p: &Page) {
             "Accessibility probes: {} text elements measured for contrast, {} below the minimum · {} elements reached with Tab",
             r.contrast_checked, r.contrast_fail_count, r.focus_tested
         )).weak());
-        let contrast: Vec<String> = r
-            .contrast
-            .iter()
-            .map(|c| {
-                format!(
-                    "{:.2}:1 (needs {:.1}:1)  {} on {}  ×{}  \"{}\"",
-                    c.ratio, c.required, c.fg, c.bg, c.count, c.text
-                )
-            })
-            .collect();
+        let contrast: Vec<String> = r.contrast.iter().map(|c| c.to_string()).collect();
         list(ui, "Low contrast text (WCAG 1.4.3)", &contrast, ISSUE);
         list(
             ui,
@@ -164,6 +159,21 @@ pub(super) fn rendered_tab(ui: &mut egui::Ui, p: &Page) {
             ui,
             "Click handlers not reachable by keyboard (WCAG 2.1.1)",
             &r.click_no_keyboard,
+            WARNING,
+        );
+    }
+    if let Some(m) = &r.phone {
+        ui.add_space(6.0);
+        ui.label(RichText::new(format!(
+            "On a phone (390 pixels wide): {} · {} tap targets too small · {}% of the text under 12 pixels",
+            if m.overflow_px > 0 { format!("scrolls {} pixels sideways", m.overflow_px) } else { "fits the screen".to_string() },
+            m.small_targets, m.small_text_pct
+        )).weak());
+        list(ui, "Reaches past the phone screen", &m.overflow, ISSUE);
+        list(
+            ui,
+            "Tap targets too small (WCAG 2.5.8)",
+            &m.small_target_samples,
             WARNING,
         );
     }

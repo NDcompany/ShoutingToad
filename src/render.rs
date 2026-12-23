@@ -72,6 +72,25 @@ pub struct Rendered {
     pub focus_not_visible: Vec<String>,
     /// Elements with mouse click handlers that keyboard users cannot reach (capped at 10).
     pub click_no_keyboard: Vec<String>,
+    /// Layout at phone width; `None` when not asked for or not measured (no viewport tag).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phone: Option<Phone>,
+}
+
+/// The page laid out on a screen 390 CSS pixels wide.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Phone {
+    /// How far the page can be scrolled sideways, in CSS pixels.
+    pub overflow_px: u32,
+    /// The innermost elements that reach past the screen (capped at 5).
+    pub overflow: Vec<String>,
+    /// Links, buttons and fields under 24 by 24 pixels with too little room around them.
+    pub small_targets: usize,
+    /// The first of those, with their size (capped at 10).
+    pub small_target_samples: Vec<String>,
+    /// Share of the visible text smaller than 12 pixels, in percent.
+    pub small_text_pct: u32,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -84,6 +103,16 @@ pub struct ContrastIssue {
     pub required: f32,
     /// Elements on the page with this colour pair and text size.
     pub count: usize,
+}
+
+impl std::fmt::Display for ContrastIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "{:.2}:1 (needs {:.1}:1)  {} on {}  ×{}  \"{}\"",
+            self.ratio, self.required, self.fg, self.bg, self.count, self.text
+        )
+    }
 }
 
 // ---------------------------------------------------------------- browser detection
@@ -509,6 +538,7 @@ pub struct Pool {
     dir: PathBuf,
     closed: AtomicBool,
     user_agent: String,
+    phone: bool,
     timeout: Duration,
 }
 
@@ -519,6 +549,7 @@ impl Pool {
         tabs: usize,
         user_agent: &str,
         timeout_secs: u64,
+        phone: bool,
         stop: &AtomicBool,
     ) -> Result<Pool, String> {
         let exe = find_browser(explicit)?;
@@ -550,10 +581,11 @@ impl Pool {
             "--hide-scrollbars",
             "--password-store=basic",
             "--use-mock-keychain",
-            // images do not change the DOM; skipping them saves most of the bandwidth
-            "--blink-settings=imagesEnabled=false",
             "--window-size=1366,900",
         ])
+        // Images do not change the DOM; skipping them saves most of the bandwidth. The phone
+        // layout needs them: a wide photo is what most often makes a page too wide.
+        .args((!phone).then_some("--blink-settings=imagesEnabled=false"))
         .arg(format!("--user-data-dir={}", dir.display()))
         .arg("about:blank")
         .stdin(Stdio::null())
@@ -621,6 +653,7 @@ impl Pool {
             dir,
             closed: AtomicBool::new(false),
             user_agent: user_agent.to_string(),
+            phone,
             timeout: Duration::from_secs(timeout_secs.max(5)),
         };
         // From here on, dropping `pool` on an error kills the browser.
@@ -779,7 +812,7 @@ impl Pool {
                 Vec::new(),
             );
         };
-        let res = render_in(&mut tab, url, self.timeout, stop);
+        let res = render_in(&mut tab, url, self.timeout, self.phone, stop);
         let healthy = res.as_ref().map(|s| !s.timed_out).unwrap_or(false) && !tab.crashed;
         let errors = std::mem::take(&mut tab.errors);
         self.release(tab, healthy, stop);
@@ -989,6 +1022,7 @@ struct Snapshot {
     html: String,
     timed_out: bool,
     a11y: Option<A11yRaw>,
+    phone: Option<Phone>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1016,6 +1050,7 @@ fn render_in(
     tab: &mut Tab,
     url: &str,
     timeout: Duration,
+    phone: bool,
     stop: &AtomicBool,
 ) -> Result<Snapshot, String> {
     let start = Instant::now();
@@ -1086,12 +1121,57 @@ fn render_in(
             return Err(e.clone());
         }
     }
+    let phone = match phone.then(|| phone_probe(tab, stop)) {
+        Some(Err(e)) if e == STOPPED => return Err(e),
+        r => r.and_then(Result::ok).flatten(),
+    };
     Ok(Snapshot {
+        phone,
         final_url: s["url"].as_str().unwrap_or(url).to_string(),
         html: s["html"].as_str().unwrap_or("").to_string(),
         timed_out,
         a11y: probed.is_ok().then_some(a11y),
     })
+}
+
+/// Lay the page out at phone width and measure it. The tab always goes back to its own size.
+fn phone_probe(tab: &mut Tab, stop: &AtomicBool) -> Result<Option<Phone>, String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // Errors that only the resize causes are not the page's own.
+    let errors = tab.errors.len();
+    tab.call(
+        "Emulation.setDeviceMetricsOverride",
+        json!({"width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": true}),
+        deadline,
+        stop,
+    )?;
+    // Scripts that react to the new width get a moment to do so, and a page that looks too wide
+    // gets a second one: some are still half way. Pictures get up to 3 s to arrive.
+    let mut measure = |ms: u64| -> Result<Option<Phone>, String> {
+        let settled = Instant::now() + Duration::from_millis(ms);
+        tab.pump(settled, stop, |_| false)?;
+        let images_until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < images_until
+            && tab.eval(IMAGES_JS, false, deadline, stop)?.as_bool() == Some(false)
+        {
+            let slice = Instant::now() + Duration::from_millis(200);
+            tab.pump(slice, stop, |_| false)?;
+        }
+        let v = tab.eval(PHONE_JS, false, deadline, stop)?;
+        Ok(serde_json::from_value(v).unwrap_or_default())
+    };
+    let mut r = measure(250);
+    if matches!(&r, Ok(Some(m)) if m.overflow_px > 0) {
+        r = measure(1000);
+    }
+    tab.errors.truncate(errors);
+    tab.call(
+        "Emulation.clearDeviceMetricsOverride",
+        json!({}),
+        Instant::now() + Duration::from_secs(5),
+        stop,
+    )?;
+    r
 }
 
 fn focus_probe(
@@ -1180,6 +1260,7 @@ fn summarize(raw: &HtmlData, snap: &Snapshot, url: &str) -> (Rendered, Vec<Link>
         fails.truncate(10);
         out.contrast = fails;
     }
+    out.phone = snap.phone.clone();
     let links = new.into_iter().cloned().collect();
     (out, links)
 }
@@ -1424,6 +1505,98 @@ const CLICK_JS: &str = r#"(() => {
   return out;
 })()"#;
 
+/// Load the pictures that wait for scrolling; true once all have arrived or failed.
+const IMAGES_JS: &str = "[...document.images].slice(0, 300).map(i => { if (i.loading === 'lazy') i.loading = 'eager'; return i.complete; }).every(Boolean)";
+
+/// Phone layout: what makes the page scroll sideways, tap targets that fail WCAG 2.5.8 (24 by 24
+/// pixels, or enough room around them; links inside a sentence and browser-drawn checkboxes are
+/// exempt) and the share of small text. `null` without a viewport tag: phones then draw the
+/// desktop page zoomed out, which has its own check.
+const PHONE_JS: &str = r#"(() => {
+  if (!document.body || !document.querySelector('meta[name="viewport" i]')) return null;
+  const root = document.documentElement, body = document.body;
+  scrollTo(0, 0);
+  const width = root.clientWidth;
+  const css = new Map(), style = e => { let s = css.get(e); if (!s) css.set(e, s = getComputedStyle(e)); return s; };
+  const text = e => (e.getAttribute('aria-label') || e.innerText || e.value || e.getAttribute('alt') || e.getAttribute('title') || '').trim().replace(/\s+/g, ' ').slice(0, 50);
+  const label = e => '<' + e.tagName.toLowerCase() + (e.id ? ' id="' + e.id + '"' : '') + (typeof e.className === 'string' && e.className ? ' class="' + e.className.slice(0, 40) + '"' : '') + '> ' + text(e);
+  const shown = e => !e.checkVisibility || e.checkVisibility({opacityProperty: true, visibilityProperty: true});
+  const out = {overflow_px: 0, overflow: [], small_targets: 0, small_target_samples: [], small_text_pct: 0};
+
+  const cuts = e => /hidden|clip/.test(style(e).overflowX);
+  if (root.scrollWidth > width + 1 && !cuts(root) && !cuts(body)) {
+    out.overflow_px = Math.round(root.scrollWidth - width);
+    const past = [];
+    let n = 0;
+    for (const e of body.querySelectorAll('*')) {
+      if (++n > 5000) break;
+      const r = e.getBoundingClientRect();
+      if (r.right <= width + 1 || r.width < 1 || !shown(e)) continue;
+      let p = e, inside = false; // cut off or scrolling in a box of its own, or fixed
+      while (p && p !== body) {
+        if (style(p).position === 'fixed' || (p !== e && style(p).overflowX !== 'visible')) { inside = true; break; }
+        p = p.parentElement;
+      }
+      if (!inside) past.push(e);
+    }
+    out.overflow = past.filter(e => !past.some(o => o !== e && e.contains(o))).slice(0, 5)
+      .map(e => { const r = e.getBoundingClientRect(); return label(e) + ' (' + Math.round(r.width) + ' px wide, ends at ' + Math.round(r.right) + ')'; });
+  }
+
+  const targets = [];
+  for (const e of body.querySelectorAll('a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=tab]')) {
+    if (targets.length >= 1500) break;
+    if (e.type === 'hidden' || e.disabled || !shown(e)) continue;
+    const r = e.getBoundingClientRect();
+    // hidden for the eye only (skip links, 1 px boxes) or parked off the screen
+    if (r.width < 2 || r.height < 2 || r.right <= 0 || r.bottom <= 0 || style(e).pointerEvents === 'none') continue;
+    if (/rect\(/.test(style(e).clip) || style(e).clipPath.startsWith('inset(50%')) continue;
+    // an image or heading in a link can be larger than the link's own box
+    let w = r.width, h = r.height;
+    for (const c of e.querySelectorAll('img,svg,span,div,h1,h2,h3,h4,p')) { const k = c.getBoundingClientRect(); w = Math.max(w, k.width); h = Math.max(h, k.height); }
+    targets.push({e, r, small: w < 23.5 || h < 23.5, w, h});
+  }
+  const exempt = t => {
+    const e = t.e;
+    if (/^(checkbox|radio)$/.test(e.type || '')) return true;
+    if (style(e).display !== 'inline') return false;
+    let p = e.parentElement; // a link in a sentence: its paragraph holds text that is not a link
+    while (p && p !== body && style(p).display === 'inline') p = p.parentElement;
+    if (!p) return false;
+    const walk = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
+    let n = 0, words = 0, node;
+    while ((node = walk.nextNode()) && ++n < 200 && words < 15)
+      if (!node.parentElement.closest('a,button,script,style')) words += (node.nodeValue.match(/[\p{L}\p{N}]/gu) || []).length;
+    return words >= 15;
+  };
+  for (const t of targets) {
+    if (!t.small || exempt(t)) continue;
+    const x = t.r.left + t.r.width / 2, y = t.r.top + t.r.height / 2;
+    const near = targets.some(o => {
+      if (o === t || o.e.contains(t.e) || t.e.contains(o.e)) return false;
+      if (o.small) { const a = o.r.left + o.r.width / 2, b = o.r.top + o.r.height / 2; if (Math.hypot(a - x, b - y) < 24) return true; }
+      const dx = Math.max(o.r.left - x, 0, x - o.r.right), dy = Math.max(o.r.top - y, 0, y - o.r.bottom);
+      return Math.hypot(dx, dy) < 12;
+    });
+    if (!near) continue;
+    out.small_targets++;
+    if (out.small_target_samples.length < 10) out.small_target_samples.push(label(t.e) + ' (' + Math.round(t.w) + ' by ' + Math.round(t.h) + ' px)');
+  }
+
+  let all = 0, small = 0, budget = 5000, node;
+  const walk = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+  while ((node = walk.nextNode()) && budget-- > 0) {
+    const n = node.nodeValue.trim().length, e = node.parentElement;
+    if (!n || !e || e.closest('script,style,noscript,template,svg') || !shown(e)) continue;
+    const r = e.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+    all += n;
+    if (parseFloat(style(e).fontSize) < 12) small += n;
+  }
+  out.small_text_pct = all ? Math.round(100 * small / all) : 0;
+  return out;
+})()"#;
+
 // ---------------------------------------------------------------- reports
 
 /// Section for report.html comparing raw and rendered pages; empty when nothing was rendered.
@@ -1576,6 +1749,7 @@ mod tests {
             &u,
         );
         let snap = Snapshot {
+            phone: None,
             final_url: "https://e.com/".into(),
             html: r#"<title>JS</title><link rel=canonical href="https://e.com/x"><meta name=robots content=noindex><a href=/a>a</a><a href=/b>b</a><a href=/b>again</a>"#.into(),
             timed_out: false,

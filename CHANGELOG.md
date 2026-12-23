@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- **`--phone`** checks every page on a phone screen 390 pixels wide: pages that scroll sideways (and the elements that cause it), links and buttons too small to tap (WCAG 2.5.8), and mostly small text. It uses the Chrome or Edge on this computer, like `--render`, and loads the pictures, so it is slower.
+- **`render_details.csv`** names what each check on a rendered page found: the elements with low contrast, without visible focus or out of reach of the keyboard, the JavaScript errors, and the phone layout problems.
+
 ### Fixed
 
 - `wayback download --exact` downloads one capture of the page you asked for: the newest in the range, whether the archive saved it under http, https or www. It used to treat every spelling as a separate page, so with `--limit 1` it could pick an address such as `http://user@example.com/` and fail. It now reads only the newest rows of the index instead of all of them (example.com, one year: 1 request instead of 13).

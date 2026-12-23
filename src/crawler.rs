@@ -74,6 +74,8 @@ pub struct Config {
     pub browser_path: String,
     /// Browser tabs rendering at once (never more than `threads`).
     pub render_tabs: usize,
+    /// With `render`: load images too, and lay every page out at phone width.
+    pub phone: bool,
     /// Longest Retry-After to wait for on a 429, in seconds.
     pub max_retry_after_secs: u64,
     /// Retry rate-limited URLs once more at the end of the crawl.
@@ -144,6 +146,7 @@ impl Default for Config {
             render: false,
             browser_path: String::new(),
             render_tabs: 4,
+            phone: false,
             max_retry_after_secs: 300,
             retry_pass: true,
             per_site_pages: 0,
@@ -731,6 +734,7 @@ fn run(sh: Arc<Shared>, seeds: Vec<Url>) {
                 tabs,
                 &c.user_agent,
                 c.timeout_secs,
+                c.phone,
                 &sh.stop,
             ) {
                 Ok(p) => {

@@ -810,6 +810,40 @@ pub fn contacts_csv_to<W: io::Write>(w: W, crawl: &Crawl) -> io::Result<W> {
     out.finish()
 }
 
+/// What a check on the rendered page found: one row per element or error behind it.
+pub fn render_details_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -> io::Result<W> {
+    let mut out = Csv::new(w, &["Issue ID", "Address", "Detail"])?;
+    let cat = catalogue();
+    for (i, hits) in audit.triggered() {
+        let id = cat[i].id.as_str();
+        for &pi in hits {
+            let p = &crawl.pages[pi];
+            let Some(r) = p.rendered.as_deref() else {
+                continue;
+            };
+            let phone = r.phone.as_ref();
+            let details: Vec<String> = match id {
+                "render.js_errors" => r.js_errors.clone(),
+                "a11y.low_contrast" => r.contrast.iter().map(|c| c.to_string()).collect(),
+                "a11y.focus_not_visible" => r.focus_not_visible.clone(),
+                "a11y.click_not_keyboard" => r.click_no_keyboard.clone(),
+                "mobile.scrolls_sideways" => phone.map(|m| m.overflow.clone()).unwrap_or_default(),
+                "mobile.small_tap_targets" => phone
+                    .map(|m| m.small_target_samples.clone())
+                    .unwrap_or_default(),
+                "mobile.small_text" => phone
+                    .map(|m| vec![format!("{}% of the text is under 12 px", m.small_text_pct)])
+                    .unwrap_or_default(),
+                _ => continue,
+            };
+            for d in &details {
+                out.row(&[&id, &p.url, d])?;
+            }
+        }
+    }
+    out.finish()
+}
+
 pub fn schema_csv_to<W: io::Write>(w: W, crawl: &Crawl) -> io::Result<W> {
     let mut out = Csv::new(
         w,

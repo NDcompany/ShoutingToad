@@ -34,6 +34,7 @@ pub const CRITERIA: &[Criterion] = &[
     c("2.4.3", "Focus Order", "A"),
     c("2.4.4", "Link Purpose (In Context)", "A"),
     c("2.4.7", "Focus Visible", "AA"),
+    c("2.5.8", "Target Size (Minimum)", "AA"),
     c("3.1.1", "Language of Page", "A"),
     c("4.1.2", "Name, Role, Value", "A"),
 ];
@@ -61,6 +62,8 @@ pub const MAP: &[(&str, &str)] = &[
     ("mobile.zoom_disabled", "1.4.4"),
     ("mobile.missing_viewport", "1.4.10"),
     ("mobile.viewport_not_device_width", "1.4.10"),
+    ("mobile.scrolls_sideways", "1.4.10"),
+    ("mobile.small_tap_targets", "2.5.8"),
     ("a11y.click_not_keyboard", "2.1.1"),
     ("redirects.meta_refresh", "2.2.1"),
     ("redirects.meta_refresh_reload", "2.2.1"),
@@ -82,6 +85,7 @@ const RENDERED: &[&str] = &[
     "a11y.low_contrast",
     "a11y.focus_not_visible",
     "a11y.click_not_keyboard",
+    "mobile.small_tap_targets",
 ];
 
 /// Criteria a check relates to, e.g. "1.1.1 (A)".
