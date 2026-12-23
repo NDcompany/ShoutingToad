@@ -204,6 +204,7 @@ fn renders_js_site_compares_raw_and_rendered_and_cleans_up() {
         );
         s
     });
+    let early = cfg.clone();
     let h = crawler::start(vec![slow.url("/")], false, cfg).unwrap();
     let t = Instant::now();
     while t.elapsed() < Duration::from_secs(4) {
@@ -227,6 +228,27 @@ fn renders_js_site_compares_raw_and_rendered_and_cleans_up() {
         "browser left running after stop"
     );
     assert_eq!(profile_dirs(), 0, "browser profile left behind after stop");
+
+    // Stop while the browser is still starting: Finished also means it is gone.
+    let h = crawler::start(vec![slow.url("/")], false, early).unwrap();
+    let t = Instant::now();
+    while render::live_browsers() == 0 {
+        assert!(t.elapsed() < Duration::from_secs(60), "no browser started");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    h.stop.store(true, Ordering::Relaxed);
+    loop {
+        match h.rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(Event::Finished) => break,
+            Ok(_) => {}
+            Err(e) => panic!("no Finished after an early stop: {e}"),
+        }
+    }
+    assert_eq!(
+        render::live_browsers(),
+        0,
+        "browser left running after an early stop"
+    );
 }
 
 const RENDER_A11Y: [&str; 3] = [

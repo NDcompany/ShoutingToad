@@ -767,8 +767,16 @@ fn run(sh: Arc<Shared>, seeds: Vec<Url>) {
         }
         None => Some((SiteInfo::default(), Vec::new())),
     };
-    let launched = launch.is_none_or(|l| wait_or_stop(&sh, std::slice::from_ref(&l)));
+    let launched = launch
+        .as_ref()
+        .is_none_or(|l| wait_or_stop(&sh, std::slice::from_ref(l)));
     let Some((mut site, sitemap_urls)) = setup.filter(|_| launched) else {
+        // Stopped while the browser was starting: Finished must mean it is gone, because the
+        // program may exit next and macOS would leave it running. The launch sees `stop` too.
+        if let Some(l) = launch {
+            let _ = l.join();
+        }
+        drop(_close);
         let _ = sh.tx.send(Event::Finished);
         return;
     };
