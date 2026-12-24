@@ -1431,7 +1431,7 @@ fn capture(
     };
     let mut tallest = measure(tab)?.max(expect);
     let mut jpg = String::new();
-    let mut stuck = false;
+    let mut stuck = 0;
     // Some sites swap their content, or move it into a scroll box, a moment after loading. Go
     // again if the height changed around the picture, or most of the height seen before is gone.
     // Of several pictures the largest file wins: one taken during a change is mostly empty.
@@ -1469,13 +1469,22 @@ fn capture(
             tab.pump(slice, stop, |_| false)?;
             continue;
         }
+        // Now and then Chrome never answers the request for a picture. That is rarer when it has
+        // just drawn the page, and asking again helps.
+        let frames =
+            "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(1))))";
+        let _ = tab.call(
+            "Runtime.evaluate",
+            json!({"expression": frames, "awaitPromise": true}),
+            deadline.min(Instant::now() + Duration::from_secs(2)),
+            stop,
+        );
         // Chrome enlarges the window for the picture, and some sites rebuild themselves then.
         // With scripts paused they cannot.
         scripts(tab, false)?;
-        // Now and then Chrome never answers, mostly for a page of one screen. Asking again helps.
         let limit = match stuck {
-            true => deadline,
-            false => deadline.min(Instant::now() + Duration::from_secs(8)),
+            0 | 1 => deadline.min(Instant::now() + Duration::from_secs(7)),
+            _ => deadline,
         };
         let shot = tab.call(
             "Page.captureScreenshot",
@@ -1487,8 +1496,8 @@ fn capture(
             stop,
         );
         scripts(tab, true)?;
-        if !stuck && matches!(&shot, Err(e) if e == TIMEOUT) {
-            stuck = true;
+        if stuck < 2 && matches!(&shot, Err(e) if e == TIMEOUT) {
+            stuck += 1;
             continue;
         }
         let shot = shot?;

@@ -200,7 +200,8 @@ fn renders_js_site_compares_raw_and_rendered_and_cleans_up() {
         axe: true,
         screenshots: shots.display().to_string(),
         threads: 4,
-        timeout_secs: 5,
+        // Chrome has just started, and on a busy machine its first page can take over 5 seconds.
+        timeout_secs: 15,
         check_external: false,
         ..config()
     };
