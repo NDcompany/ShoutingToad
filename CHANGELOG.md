@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `--phone` also looks at how each page loads. Three new checks: **Content Moves While the Page Loads** (CLS above 0.1, with the elements that moved), **Largest Image Loads Lazily** and **Largest Image Is a CSS Background**. The Rendered tab and `render_details.csv` name the elements. The times are measured on your computer, so no check uses them.
+
 ## 1.3.1
 
 ### Fixed

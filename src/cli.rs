@@ -95,7 +95,8 @@ const OPT_CRAWL_TAIL: &str =
     --chrome <PATH>         Browser to render with (default: detect Chrome, Chromium, Edge)
     --render-tabs <N>       Browser tabs rendering at once (default 4)
     --phone                 Render, and check each page on a phone screen: scrolls sideways, tap
-                            targets too small, small text (loads images, so it is slower)
+                            targets too small, small text. Also checks what moves while the page
+                            loads and its largest image (loads images, so it is slower)
     --screenshots <DIR>     Like --phone, and save a full-page desktop and phone picture of every
                             page in DIR, with index.csv
     --crux-key <KEY>        Google API key for Chrome UX Report field data (Core Web

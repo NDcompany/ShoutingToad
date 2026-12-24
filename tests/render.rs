@@ -129,6 +129,28 @@ console.error('fixture boom');
             &format!("<title>Fine on phones</title><link rel=\"canonical\" href=\"{base}/phone-ok\">"),
         ),
     );
+    // Loading: a box pushes the page down and the largest picture is lazy; or it is a background.
+    s.insert(
+        "/hero.svg".into(),
+        // browsers skip pictures with very little data for their size
+        html(format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"900\" height=\"500\"><!--{}--><rect width=\"900\" height=\"500\" fill=\"teal\"/></svg>", "x".repeat(60_000)))
+            .set("Content-Type", "image/svg+xml"),
+    );
+    s.insert(
+        "/load-lazy".into(),
+        page(
+            "<p>Start</p><div id=\"late\"></div><h1>Lazy</h1><img id=\"hero\" alt=\"Hero\" loading=\"lazy\" width=\"900\" height=\"500\" src=\"/hero.svg\">\
+             <script>setTimeout(() => late.style.height = '300px', 250)</script>",
+            &format!("<title>Lazy hero</title><link rel=\"canonical\" href=\"{base}/load-lazy\">"),
+        ),
+    );
+    s.insert(
+        "/load-background".into(),
+        page(
+            "<h1>Background</h1><div id=\"banner\" style=\"width:900px;height:500px;background:url(/hero.svg)\"></div>",
+            &format!("<title>Background hero</title><link rel=\"canonical\" href=\"{base}/load-background\">"),
+        ),
+    );
     s.insert(
         "/hang.js".into(),
         Route::new(200, "text/javascript", "1").delay(20_000),
@@ -180,6 +202,8 @@ fn renders_js_site_compares_raw_and_rendered_and_cleans_up() {
         "/phone-image",
         "/inner-scroll",
         "/rebuilds",
+        "/load-lazy",
+        "/load-background",
     ]
     .map(|p| srv.url(p));
     let a = Audited::new(crawl(&seeds, false, cfg.clone()), &srv.base);
@@ -259,6 +283,38 @@ fn renders_js_site_compares_raw_and_rendered_and_cleans_up() {
     for id in PHONE {
         a.hit(id, "/phone-bad");
     }
+    let load = |path: &str| {
+        a.page(path)
+            .rendered
+            .as_ref()
+            .unwrap()
+            .load
+            .clone()
+            .unwrap()
+    };
+    let lazy = load("/load-lazy");
+    assert!(
+        lazy.cls > 0.1 && lazy.lcp.contains("hero") && lazy.lcp_ms > 0,
+        "{lazy:?}"
+    );
+    assert!(
+        lazy.shifts
+            .iter()
+            .any(|s| s.contains("<h1> Lazy") && s.contains("px down")),
+        "{lazy:?}"
+    );
+    a.hit("performance.layout_shift", "/load-lazy");
+    a.hit("performance.lcp_lazy", "/load-lazy");
+    a.no_hit("performance.lcp_background", "/load-lazy");
+    let background = load("/load-background");
+    assert!(
+        background.lcp_url.ends_with("/hero.svg") && background.cls < 0.01,
+        "{background:?}"
+    );
+    a.hit("performance.lcp_background", "/load-background");
+    for id in LOAD {
+        a.no_hit(id, "/phone-ok");
+    }
     let details =
         shouting_toad::report::render_details_csv_to(Vec::new(), &a.crawl, &a.audit).unwrap();
     let details = String::from_utf8(details).unwrap();
@@ -267,6 +323,8 @@ fn renders_js_site_compares_raw_and_rendered_and_cleans_up() {
         "photo",
         "a11y.low_contrast,",
         "fixture boom",
+        "performance.layout_shift,",
+        "px down)",
     ] {
         assert!(details.contains(part), "{part} not in {details}");
     }
@@ -388,6 +446,12 @@ const PHONE: [&str; 3] = [
     "mobile.scrolls_sideways",
     "mobile.small_tap_targets",
     "mobile.small_text",
+];
+
+const LOAD: [&str; 3] = [
+    "performance.layout_shift",
+    "performance.lcp_lazy",
+    "performance.lcp_background",
 ];
 
 const RENDER_A11Y: [&str; 3] = [
