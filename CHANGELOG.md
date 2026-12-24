@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.1
+
+### Fixed
+
+- `--screenshots`: on a site that rebuilds its page after the screen size changes, the phone picture could show only the first screen. The page now gets time to come back.
+- `--screenshots`: a picture could be missing, after a wait of 30 seconds, when two pages were photographed at the same moment. Tabs now take turns.
+
 ## 1.3.0
 
 Every page can now be checked on a phone screen and photographed on desktop and phone. 480 checks.

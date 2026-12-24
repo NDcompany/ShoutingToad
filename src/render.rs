@@ -1208,12 +1208,14 @@ fn render_in(
             return Err(e.clone());
         }
     }
-    let desktop_jpg = match shots.then(|| capture(tab, 1366, stop)) {
+    let (desktop_jpg, height) = match shots.then(|| capture(tab, 1366, 0.0, stop)) {
         Some(Err(e)) if e == STOPPED => return Err(e),
-        r => r.and_then(Result::ok),
+        Some(Ok((jpg, height))) => (Some(jpg), height),
+        _ => (None, 0.0),
     };
     let mut phone_jpg = None;
-    let phone = match phone.then(|| phone_probe(tab, shots.then_some(&mut phone_jpg), stop)) {
+    let jpg = shots.then_some((&mut phone_jpg, height));
+    let phone = match phone.then(|| phone_probe(tab, jpg, stop)) {
         Some(Err(e)) if e == STOPPED => return Err(e),
         r => r.and_then(Result::ok).flatten(),
     };
@@ -1267,11 +1269,19 @@ const REROLL_JS: &str = r#"(() => {
 })()"#;
 
 /// The page from top to bottom as a JPEG, `width` pixels wide and at most 12,000 tall. Scrolls
-/// through it first: many pages show their sections only once they are reached.
-fn capture(tab: &mut Tab, width: u32, stop: &AtomicBool) -> Result<Vec<u8>, String> {
+/// through it first: many pages show their sections only once they are reached. `expect` is the
+/// height the page had at another width, or 0. Also returns the greatest height seen.
+fn capture(
+    tab: &mut Tab,
+    width: u32,
+    expect: f64,
+    stop: &AtomicBool,
+) -> Result<(Vec<u8>, f64), String> {
     use base64::Engine;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let measure = |tab: &mut Tab| -> Result<f64, String> {
+    /// Chrome can hang on a picture while another tab takes one, so only one tab does at a time.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let mut deadline = Instant::now() + Duration::from_secs(30);
+    let measure = |tab: &mut Tab, deadline: Instant| -> Result<f64, String> {
         let js = "Math.max(innerHeight, document.documentElement.scrollHeight)";
         let h = tab.eval(js, false, deadline, stop)?;
         Ok(h.as_f64().unwrap_or(900.0))
@@ -1281,11 +1291,11 @@ fn capture(tab: &mut Tab, width: u32, stop: &AtomicBool) -> Result<Vec<u8>, Stri
         tab.call(
             "Emulation.setScriptExecutionDisabled",
             off,
-            deadline + Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(10),
             stop,
         )
     };
-    let mut tallest = measure(tab)?;
+    let mut tallest = measure(tab, deadline)?.max(expect);
     let mut jpg = String::new();
     // Some sites swap their content, or move it into a scroll box, a moment after loading. Go
     // again if the height changed around the picture, or most of the height seen before is gone.
@@ -1310,20 +1320,26 @@ fn capture(tab: &mut Tab, width: u32, stop: &AtomicBool) -> Result<Vec<u8>, Stri
         let to_top =
             "document.activeElement?.blur(); scrollTo({top: 0, left: 0, behavior: 'instant'})";
         tab.eval(to_top, false, deadline, stop)?;
-        let height = measure(tab)?;
+        let height = measure(tab, deadline)?;
         tallest = height.max(tallest);
         // Headers that react to scrolling need a moment to go back, too.
         let slice = Instant::now() + Duration::from_millis(300);
         tab.pump(slice, stop, |_| false)?;
         // A page of one screen is rare, and what a page looks like while it rebuilds itself.
         let one_screen = height < 900.0 && attempt < 2;
-        if one_screen || height * 2.0 < tallest || (measure(tab)? - height).abs() > 50.0 {
-            let slice = Instant::now() + Duration::from_millis(300);
+        // The last attempt takes what is there: some pages really are that much shorter.
+        let too_short = height * 2.0 < tallest && (attempt < 4 || !jpg.is_empty());
+        if one_screen || too_short || (measure(tab, deadline)? - height).abs() > 50.0 {
+            let slice = Instant::now() + Duration::from_millis(if too_short { 1000 } else { 300 });
             tab.pump(slice, stop, |_| false)?;
             continue;
         }
         // Chrome enlarges the window for the picture, and some sites rebuild themselves then.
         // With scripts paused they cannot.
+        let waiting = Instant::now();
+        let turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        deadline += waiting.elapsed();
+        tab.call("Page.bringToFront", json!({}), deadline, stop)?;
         scripts(tab, false)?;
         let shot = tab.call(
             "Page.captureScreenshot",
@@ -1334,6 +1350,7 @@ fn capture(tab: &mut Tab, width: u32, stop: &AtomicBool) -> Result<Vec<u8>, Stri
             deadline,
             stop,
         );
+        drop(turn);
         scripts(tab, true)?;
         let shot = shot?;
         if let Some(data) = shot["data"].as_str().filter(|d| d.len() > jpg.len()) {
@@ -1341,7 +1358,7 @@ fn capture(tab: &mut Tab, width: u32, stop: &AtomicBool) -> Result<Vec<u8>, Stri
         }
         let slice = Instant::now() + Duration::from_millis(300);
         tab.pump(slice, stop, |_| false)?;
-        if (measure(tab)? - height).abs() <= 50.0 {
+        if (measure(tab, deadline)? - height).abs() <= 50.0 {
             break;
         }
     }
@@ -1351,13 +1368,15 @@ fn capture(tab: &mut Tab, width: u32, stop: &AtomicBool) -> Result<Vec<u8>, Stri
     }
     base64::engine::general_purpose::STANDARD
         .decode(jpg)
+        .map(|jpg| (jpg, tallest))
         .map_err(|e| e.to_string())
 }
 
 /// Lay the page out at phone width and measure it. The tab always goes back to its own size.
+/// `jpg` is where the picture goes, if one is wanted, and the page's height on the desktop.
 fn phone_probe(
     tab: &mut Tab,
-    jpg: Option<&mut Option<Vec<u8>>>,
+    jpg: Option<(&mut Option<Vec<u8>>, f64)>,
     stop: &AtomicBool,
 ) -> Result<Option<Phone>, String> {
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1382,8 +1401,8 @@ fn phone_probe(
     if matches!(&r, Ok(Some(m)) if m.overflow_px > 0) {
         r = measure(1000);
     }
-    if let Some(jpg) = jpg {
-        *jpg = capture(tab, 390, stop).ok();
+    if let Some((jpg, height)) = jpg {
+        *jpg = capture(tab, 390, height, stop).ok().map(|c| c.0);
     }
     tab.errors.truncate(errors);
     tab.call(

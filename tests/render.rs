@@ -105,6 +105,16 @@ console.error('fixture boom');
             &format!("<title>Page with its own scroll box</title><link rel=\"canonical\" href=\"{base}/inner-scroll\"><style>body{{margin:0;height:100vh;overflow:hidden}}</style>"),
         ),
     );
+    // ...a page that is empty for a while after a change of width, while it rebuilds itself...
+    s.insert(
+        "/rebuilds".into(),
+        page(
+            "<h1>Rebuilds</h1><div id=\"all\" style=\"height:5000px\">Tall</div>\
+             <script>let w = innerWidth; addEventListener('resize', () => { if (innerWidth === w) return; w = innerWidth;\
+             all.style.display = 'none'; setTimeout(() => all.style.display = '', 3500); });</script>",
+            &format!("<title>Page that rebuilds itself</title><link rel=\"canonical\" href=\"{base}/rebuilds\">"),
+        ),
+    );
     // ...and the same things done in ways that are fine.
     s.insert(
         "/phone-ok".into(),
@@ -169,6 +179,7 @@ fn renders_js_site_compares_raw_and_rendered_and_cleans_up() {
         "/phone-ok",
         "/phone-image",
         "/inner-scroll",
+        "/rebuilds",
     ]
     .map(|p| srv.url(p));
     let a = Audited::new(crawl(&seeds, false, cfg.clone()), &srv.base);
@@ -278,6 +289,7 @@ fn renders_js_site_compares_raw_and_rendered_and_cleans_up() {
     for (page, heights) in [
         ("/phone-image", 9000..=12_000),
         ("/inner-scroll", 5000..=5100),
+        ("/rebuilds", 5000..=5200),
     ] {
         let row = index.lines().find(|l| l.contains(page)).unwrap();
         for (file, width) in row.split(',').skip(2).zip([1366, 390]) {
