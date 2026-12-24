@@ -151,6 +151,14 @@ console.error('fixture boom');
             &format!("<title>Background hero</title><link rel=\"canonical\" href=\"{base}/load-background\">"),
         ),
     );
+    // axe-core: a checkbox without a state, on a page that breaks what axe-core itself uses.
+    s.insert(
+        "/axe-bad".into(),
+        page(
+            "<h1>Role</h1><div role=\"checkbox\" tabindex=\"0\" id=\"state\">Yes</div><script>window.axe = 'mine'; Array.prototype.filter = null;</script>",
+            &format!("<title>Broken roles</title><link rel=\"canonical\" href=\"{base}/axe-bad\">"),
+        ),
+    );
     s.insert(
         "/hang.js".into(),
         Route::new(200, "text/javascript", "1").delay(20_000),
@@ -189,6 +197,7 @@ fn renders_js_site_compares_raw_and_rendered_and_cleans_up() {
     let cfg = shouting_toad::crawler::Config {
         render: true,
         render_tabs: 2,
+        axe: true,
         screenshots: shots.display().to_string(),
         threads: 4,
         timeout_secs: 5,
@@ -204,6 +213,7 @@ fn renders_js_site_compares_raw_and_rendered_and_cleans_up() {
         "/rebuilds",
         "/load-lazy",
         "/load-background",
+        "/axe-bad",
     ]
     .map(|p| srv.url(p));
     let a = Audited::new(crawl(&seeds, false, cfg.clone()), &srv.base);
@@ -283,6 +293,15 @@ fn renders_js_site_compares_raw_and_rendered_and_cleans_up() {
     for id in PHONE {
         a.hit(id, "/phone-bad");
     }
+    let axe = |path: &str| a.page(path).rendered.as_ref().unwrap().axe.clone();
+    let failed = axe("/axe-bad").expect("axe-core ran");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0].id, "aria-required-attr");
+    assert_eq!(failed[0].criteria, ["4.1.2"]);
+    assert_eq!(failed[0].samples, ["#state"]);
+    a.hit("a11y.axe", "/axe-bad");
+    assert_eq!(axe("/phone-ok").map(|v| v.len()), Some(0));
+    a.no_hit("a11y.axe", "/phone-ok");
     let load = |path: &str| {
         a.page(path)
             .rendered
@@ -363,6 +382,7 @@ fn renders_js_site_compares_raw_and_rendered_and_cleans_up() {
     let report = shouting_toad::report::html_report(&a.crawl, &a.audit, "", "");
     assert!(report.contains("raw HTML vs rendered"));
     let wcag = shouting_toad::wcag::html(&a.crawl, &a.audit);
+    assert!(wcag.contains("aria-required-attr"));
     assert!(wcag.contains("1.4.3") && wcag.contains("JavaScript rendering was on"));
 
     // Stop while rendering: prompt, and the browser is gone.

@@ -97,6 +97,8 @@ const OPT_CRAWL_TAIL: &str =
     --phone                 Render, and check each page on a phone screen: scrolls sideways, tap
                             targets too small, small text. Also checks what moves while the page
                             loads and its largest image (loads images, so it is slower)
+    --axe                   Render, and run the WCAG A and AA rules of axe-core on every page
+                            (up to 2 seconds more a page)
     --screenshots <DIR>     Like --phone, and save a full-page desktop and phone picture of every
                             page in DIR, with index.csv
     --crux-key <KEY>        Google API key for Chrome UX Report field data (Core Web
@@ -558,6 +560,10 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
             }
             "--phone" => {
                 cfg.phone = true;
+                cfg.render = true;
+            }
+            "--axe" => {
+                cfg.axe = true;
                 cfg.render = true;
             }
             "--render-tabs" => {

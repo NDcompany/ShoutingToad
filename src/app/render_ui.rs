@@ -26,6 +26,10 @@ pub(super) fn settings(ui: &mut egui::Ui, c: &mut Config) {
             &mut c.phone,
             "Also check loading and the phone layout (loads images, so it is slower)",
         );
+        ui.checkbox(
+            &mut c.axe,
+            "Also run axe-core's accessibility rules (WCAG A and AA, up to 2 seconds more a page)",
+        );
         match crate::render::find_browser(&c.browser_path) {
             Ok(p) => ui.label(
                 RichText::new(format!("Using {}", p.display()))
@@ -161,6 +165,12 @@ pub(super) fn rendered_tab(ui: &mut egui::Ui, p: &Page) {
             &r.click_no_keyboard,
             WARNING,
         );
+    }
+    if let Some(rules) = &r.axe {
+        ui.add_space(6.0);
+        ui.label(RichText::new(format!("axe-core: {} WCAG rules failed", rules.len())).weak());
+        let rules: Vec<String> = rules.iter().map(|a| a.to_string()).collect();
+        list(ui, "WCAG rules failed in axe-core", &rules, ISSUE);
     }
     if let Some(l) = &r.load {
         ui.add_space(6.0);

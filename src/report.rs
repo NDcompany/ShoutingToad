@@ -835,6 +835,7 @@ pub fn render_details_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -
                 "mobile.small_text" => phone
                     .map(|m| vec![format!("{}% of the text is under 12 px", m.small_text_pct)])
                     .unwrap_or_default(),
+                "a11y.axe" => r.axe.iter().flatten().map(|a| a.to_string()).collect(),
                 "performance.layout_shift" => load
                     .map(|l| {
                         let mut v = vec![format!("CLS {:.3}", l.cls)];

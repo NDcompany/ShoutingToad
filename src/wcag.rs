@@ -211,6 +211,52 @@ pub fn csv(crawl: &Crawl, audit: &Audit) -> String {
     out
 }
 
+/// The axe-core rules that fail, over all pages. Empty when axe-core did not run.
+fn axe_section(crawl: &Crawl) -> String {
+    let ran: Vec<_> = crawl
+        .pages
+        .iter()
+        .filter(|p| ih(p))
+        .filter_map(|p| Some((p, p.rendered.as_ref()?.axe.as_ref()?)))
+        .collect();
+    if ran.is_empty() {
+        return String::new();
+    }
+    // rule id -> (rule, pages, elements, first page)
+    let mut rules = std::collections::BTreeMap::new();
+    for (p, failed) in &ran {
+        for r in failed.iter() {
+            let e = rules.entry(&r.id).or_insert((r, 0, 0, &p.url));
+            e.1 += 1;
+            e.2 += r.count;
+        }
+    }
+    let mut rules: Vec<_> = rules.into_values().collect();
+    rules.sort_by_key(|(_, pages, elements, _)| std::cmp::Reverse((*pages, *elements)));
+    let mut rows = String::new();
+    for (r, pages, elements, url) in rules {
+        let url = esc(url);
+        let _ = write!(
+            rows,
+            "<tr><td><strong>{}</strong><div class=small>{}</div></td><td>{}</td><td>{}</td><td class=num>{pages}</td><td class=num>{elements}</td><td class=small><a href=\"{url}\">{url}</a></td></tr>",
+            esc(&r.id),
+            esc(&r.help),
+            esc(&r.criteria.join(", ")),
+            esc(&r.impact),
+        );
+    }
+    let table = if rows.is_empty() {
+        "<p>No rule failed.</p>".to_string()
+    } else {
+        format!("<table><thead><tr><th>Rule</th><th>WCAG</th><th>Impact</th><th class=num>Pages</th><th class=num>Elements</th><th>First page</th></tr></thead><tbody>{rows}</tbody></table>")
+    };
+    format!(
+        "<h2>Rules failed in axe-core</h2>\n<p class=muted>axe-core by Deque Systems ran its rules for WCAG level A and AA on {} page{}. These results are not part of the table of success criteria above.</p>\n{table}\n",
+        ran.len(),
+        if ran.len() == 1 { "" } else { "s" }
+    )
+}
+
 /// Self-contained HTML starter report.
 pub fn html(crawl: &Crawl, audit: &Audit) -> String {
     let cat = catalogue();
@@ -283,6 +329,7 @@ pub fn html(crawl: &Crawl, audit: &Audit) -> String {
             if r.failing.len() == 1 { "" } else { "s" }
         );
     }
+    let axe = axe_section(crawl);
     let render_note = if rendered {
         "JavaScript rendering was on, so colour contrast (1.4.3), visible keyboard focus (2.4.7) and mouse-only click handlers (2.1.1) were measured in a real browser."
     } else {
@@ -329,7 +376,7 @@ footer {{ margin-top:40px; padding-top:12px; border-top:1px solid #d1d9e0; color
 <p class="muted">"No failures found" means the automated checks for that criterion found nothing on the pages tested. It does not mean the criterion is met.</p>
 <h2>Affected URLs</h2>
 {details_or_none}
-<footer>Generated with <a href="{repo}">ShoutingToad SEO Spider</a> v{version}. This report is not legal advice and not a conformance claim.</footer>
+{axe}<footer>Generated with <a href="{repo}">ShoutingToad SEO Spider</a> v{version}. This report is not legal advice and not a conformance claim.</footer>
 </main>
 </body>
 </html>
@@ -369,8 +416,11 @@ mod tests {
                 c.id
             );
         }
-        // every check in the Accessibility category is mapped
-        for k in catalogue().iter().filter(|k| k.category == "Accessibility") {
+        // every check in the Accessibility category is mapped; axe-core names its own criteria
+        for k in catalogue()
+            .iter()
+            .filter(|k| k.category == "Accessibility" && k.id != "a11y.axe")
+        {
             assert!(!criteria_of(&k.id).is_empty(), "{} is not mapped", k.id);
         }
         assert_eq!(criteria_of("a11y.low_contrast")[0].id, "1.4.3");

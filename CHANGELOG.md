@@ -5,6 +5,7 @@
 ### Added
 
 - `--phone` also looks at how each page loads. Three new checks: **Content Moves While the Page Loads** (CLS above 0.1, with the elements that moved), **Largest Image Loads Lazily** and **Largest Image Is a CSS Background**. The Rendered tab and `render_details.csv` name the elements. The times are measured on your computer, so no check uses them.
+- `--axe` runs the WCAG A and AA rules of [axe-core](https://github.com/dequelabs/axe-core) 4.14.1 on every rendered page: about 70 rules for ARIA, names, forms, lists, tables and frames. A new check, **WCAG Rules Failed in axe-core**, lists each rule with its elements, and the accessibility report has a table of them. Nothing is downloaded: axe-core is part of the program.
 
 ## 1.3.1
 
