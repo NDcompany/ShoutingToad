@@ -39,6 +39,10 @@ pub fn add(v: &mut Vec<Check>) {
         "Elements such as <div> or <span> with mouse click handlers that cannot get keyboard focus, so keyboard and switch users cannot use them (WCAG 2.1.1). Handlers delegated to the page root are not detected.",
         "Use a <button> or <a href> instead, or add tabindex=\"0\", a role and key handlers.",
         |p, _| tested(p).is_some_and(|r| !r.click_no_keyboard.is_empty()));
+    add!(v, "a11y.axe", A, Issue, Medium, "WCAG Rules Failed in axe-core",
+        "axe-core, the open-source accessibility engine by Deque Systems, found elements that break its rules for WCAG 2.2 level A or AA: ARIA roles and attributes, names of controls, form labels, lists, tables, frames and more. Some of its rules overlap with other checks here. Contrast has its own check.",
+        "The inspector and render_details.csv list each rule, how serious it is and the first elements. Every rule is explained at dequeuniversity.com/rules/axe.",
+        |p, _| ih(p) && p.rendered.as_deref().and_then(|r| r.axe.as_ref()).is_some_and(|a| !a.is_empty()));
 
     const M: &str = "Mobile";
     add!(v, "mobile.scrolls_sideways", M, Issue, Medium, "Page Scrolls Sideways on a Phone",

@@ -76,6 +76,8 @@ pub struct Config {
     pub render_tabs: usize,
     /// With `render`: load images too, and lay every page out at phone width.
     pub phone: bool,
+    /// With `render`: run axe-core's WCAG A and AA rules on every page.
+    pub axe: bool,
     /// With `render`: folder for full-page desktop and phone screenshots; empty = none. Turns
     /// `phone` on.
     pub screenshots: String,
@@ -150,6 +152,7 @@ impl Default for Config {
             browser_path: String::new(),
             render_tabs: 4,
             phone: false,
+            axe: false,
             screenshots: String::new(),
             max_retry_after_secs: 300,
             retry_pass: true,
@@ -733,15 +736,7 @@ fn run(sh: Arc<Shared>, seeds: Vec<Url>) {
         thread::spawn(move || {
             let c = &sh.cfg;
             let tabs = c.render_tabs.clamp(1, c.threads.max(1));
-            match crate::render::Pool::launch(
-                &c.browser_path,
-                tabs,
-                &c.user_agent,
-                c.timeout_secs,
-                c.phone,
-                c.screenshots.trim(),
-                &sh.stop,
-            ) {
+            match crate::render::Pool::launch(c, tabs, &sh.stop) {
                 Ok(p) => {
                     let _ = sh.tx.send(Event::Log(format!(
                         "Rendering JavaScript with {} ({tabs} tabs)",

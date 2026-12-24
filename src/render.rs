@@ -78,6 +78,41 @@ pub struct Rendered {
     /// How the page loaded; `None` when not asked for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub load: Option<Load>,
+    /// WCAG A and AA rules of axe-core that this page fails; `None` when not asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axe: Option<Vec<AxeRule>>,
+}
+
+/// An axe-core rule that a page fails.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AxeRule {
+    pub id: String,
+    /// "critical", "serious", "moderate" or "minor".
+    pub impact: String,
+    /// What the rule asks for.
+    pub help: String,
+    /// WCAG success criteria, such as "4.1.2".
+    pub criteria: Vec<String>,
+    /// Elements that fail it.
+    pub count: usize,
+    /// The first of those, as CSS selectors (capped at 3).
+    pub samples: Vec<String>,
+}
+
+impl std::fmt::Display for AxeRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "{} ({}, WCAG {})  {}  ×{}  {}",
+            self.id,
+            self.impact,
+            self.criteria.join(", "),
+            self.help,
+            self.count,
+            self.samples.join("  |  ")
+        )
+    }
 }
 
 /// What the browser saw while the page loaded on the desktop. The time depends on this computer
@@ -562,6 +597,7 @@ pub struct Pool {
     closed: AtomicBool,
     user_agent: String,
     phone: bool,
+    axe: bool,
     shots: Option<Shots>,
     timeout: Duration,
 }
@@ -622,15 +658,11 @@ impl Shots {
 impl Pool {
     /// Start the browser and open `tabs` tabs. Gives up when `stop` is set.
     pub fn launch(
-        explicit: &str,
+        c: &crate::crawler::Config,
         tabs: usize,
-        user_agent: &str,
-        timeout_secs: u64,
-        phone: bool,
-        screenshots: &str,
         stop: &AtomicBool,
     ) -> Result<Pool, String> {
-        let shots = match screenshots {
+        let shots = match c.screenshots.trim() {
             "" => None,
             dir => Some(Shots::open(dir).map_err(|e| {
                 format!(
@@ -638,8 +670,8 @@ impl Pool {
                 )
             })?),
         };
-        let phone = phone || shots.is_some();
-        let exe = find_browser(explicit)?;
+        let phone = c.phone || shots.is_some();
+        let exe = find_browser(&c.browser_path)?;
         static N: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "shoutingtoad-chrome-{}-{}",
@@ -739,10 +771,11 @@ impl Pool {
             cv: Condvar::new(),
             dir,
             closed: AtomicBool::new(false),
-            user_agent: user_agent.to_string(),
+            user_agent: c.user_agent.clone(),
             phone,
+            axe: c.axe,
             shots,
-            timeout: Duration::from_secs(timeout_secs.max(5)),
+            timeout: Duration::from_secs(c.timeout_secs.max(5)),
         };
         // From here on, dropping `pool` on an error kills the browser.
         let port_file = pool.dir.join("DevToolsActivePort");
@@ -914,6 +947,7 @@ impl Pool {
             url,
             self.timeout,
             self.phone,
+            self.axe,
             self.shots.is_some(),
             stop,
         );
@@ -1131,6 +1165,7 @@ struct Snapshot {
     a11y: Option<A11yRaw>,
     phone: Option<Phone>,
     load: Option<Load>,
+    axe: Option<Vec<AxeRule>>,
     desktop_jpg: Option<Vec<u8>>,
     phone_jpg: Option<Vec<u8>>,
 }
@@ -1161,6 +1196,7 @@ fn render_in(
     url: &str,
     timeout: Duration,
     phone: bool,
+    axe: bool,
     shots: bool,
     stop: &AtomicBool,
 ) -> Result<Snapshot, String> {
@@ -1224,6 +1260,10 @@ fn render_in(
         contrast: serde_json::from_value(s["contrast"].clone()).unwrap_or_default(),
         ..Default::default()
     };
+    let axe = match axe.then(|| axe_probe(tab, stop)) {
+        Some(Err(e)) if e == STOPPED => return Err(e),
+        r => r.and_then(Result::ok),
+    };
     // Keyboard probes. Failures here only lose the a11y data, not the render.
     let probe_deadline = Instant::now() + Duration::from_secs(8);
     let probed = focus_probe(tab, &mut a11y, probe_deadline, stop).and_then(|_| {
@@ -1239,19 +1279,30 @@ fn render_in(
     let (desktop_jpg, height) = match shots.then(|| capture(tab, 1366, 0.0, stop)) {
         Some(Err(e)) if e == STOPPED => return Err(e),
         Some(Ok((jpg, height))) => (Some(jpg), height),
-        _ => (None, 0.0),
+        Some(Err(e)) => {
+            if !stop.load(Ordering::Relaxed) {
+                eprintln!("warning: no desktop picture of {url}: {e}");
+            }
+            (None, 0.0)
+        }
+        None => (None, 0.0),
     };
-    let mut phone_jpg = None;
+    let mut phone_jpg = Err("the phone check failed".to_string());
     let jpg = shots.then_some((&mut phone_jpg, height));
     let phone = match phone.then(|| phone_probe(tab, jpg, stop)) {
         Some(Err(e)) if e == STOPPED => return Err(e),
         r => r.and_then(Result::ok).flatten(),
     };
+    let stopped = stop.load(Ordering::Relaxed);
+    if let (true, Err(e)) = (shots && !stopped, &phone_jpg) {
+        eprintln!("warning: no phone picture of {url}: {e}");
+    }
     Ok(Snapshot {
         phone,
         load,
+        axe,
         desktop_jpg,
-        phone_jpg,
+        phone_jpg: phone_jpg.ok(),
         final_url: s["url"].as_str().unwrap_or(url).to_string(),
         html: s["html"].as_str().unwrap_or("").to_string(),
         timed_out,
@@ -1268,6 +1319,31 @@ fn to_front(tab: &mut Tab, stop: &AtomicBool) -> Result<MutexGuard<'static, ()>,
     let deadline = Instant::now() + Duration::from_secs(5);
     tab.call("Page.bringToFront", json!({}), deadline, stop)?;
     Ok(turn)
+}
+
+/// Run axe-core on the page, in a world of its own: the page's scripts and axe-core do not see
+/// each other, and the page's security policy does not apply.
+fn axe_probe(tab: &mut Tab, stop: &AtomicBool) -> Result<Vec<AxeRule>, String> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let tree = tab.call("Page.getFrameTree", json!({}), deadline, stop)?;
+    let world = tab.call(
+        "Page.createIsolatedWorld",
+        json!({"frameId": tree["frameTree"]["frame"]["id"], "worldName": "shouting-toad"}),
+        deadline,
+        stop,
+    )?;
+    let r = tab.call(
+        "Runtime.evaluate",
+        json!({
+            "expression": format!("{AXE_CORE};{AXE_JS}"),
+            "contextId": world["executionContextId"],
+            "awaitPromise": true,
+            "returnByValue": true
+        }),
+        deadline,
+        stop,
+    )?;
+    serde_json::from_value(r["result"]["value"].clone()).map_err(|e| e.to_string())
 }
 
 /// How the page loaded. Runs before anything scrolls, presses a key or changes the page.
@@ -1355,6 +1431,7 @@ fn capture(
     };
     let mut tallest = measure(tab)?.max(expect);
     let mut jpg = String::new();
+    let mut stuck = 0;
     // Some sites swap their content, or move it into a scroll box, a moment after loading. Go
     // again if the height changed around the picture, or most of the height seen before is gone.
     // Of several pictures the largest file wins: one taken during a change is mostly empty.
@@ -1392,19 +1469,37 @@ fn capture(
             tab.pump(slice, stop, |_| false)?;
             continue;
         }
+        // Now and then Chrome never answers the request for a picture. That is rarer when it has
+        // just drawn the page, and asking again helps.
+        let frames =
+            "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(1))))";
+        let _ = tab.call(
+            "Runtime.evaluate",
+            json!({"expression": frames, "awaitPromise": true}),
+            deadline.min(Instant::now() + Duration::from_secs(2)),
+            stop,
+        );
         // Chrome enlarges the window for the picture, and some sites rebuild themselves then.
         // With scripts paused they cannot.
         scripts(tab, false)?;
+        let limit = match stuck {
+            0 | 1 => deadline.min(Instant::now() + Duration::from_secs(7)),
+            _ => deadline,
+        };
         let shot = tab.call(
             "Page.captureScreenshot",
             json!({
                 "format": "jpeg", "quality": 70, "captureBeyondViewport": true,
                 "clip": {"x": 0, "y": 0, "width": width, "height": height.min(12_000.0), "scale": 1}
             }),
-            deadline,
+            limit,
             stop,
         );
         scripts(tab, true)?;
+        if stuck < 2 && matches!(&shot, Err(e) if e == TIMEOUT) {
+            stuck += 1;
+            continue;
+        }
         let shot = shot?;
         if let Some(data) = shot["data"].as_str().filter(|d| d.len() > jpg.len()) {
             jpg = data.to_string();
@@ -1415,7 +1510,8 @@ fn capture(
             break;
         }
     }
-    tab.eval(REROLL_JS, false, deadline, stop)?;
+    // Fails on pages that replace built-in functions; the picture is good all the same.
+    let _ = tab.eval(REROLL_JS, false, deadline, stop);
     if jpg.is_empty() {
         return Err("The page kept changing".into());
     }
@@ -1429,7 +1525,7 @@ fn capture(
 /// `jpg` is where the picture goes, if one is wanted, and the page's height on the desktop.
 fn phone_probe(
     tab: &mut Tab,
-    jpg: Option<(&mut Option<Vec<u8>>, f64)>,
+    jpg: Option<(&mut Result<Vec<u8>, String>, f64)>,
     stop: &AtomicBool,
 ) -> Result<Option<Phone>, String> {
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1455,7 +1551,7 @@ fn phone_probe(
         r = measure(1000);
     }
     if let Some((jpg, height)) = jpg {
-        *jpg = capture(tab, 390, height, stop).ok().map(|c| c.0);
+        *jpg = capture(tab, 390, height, stop).map(|c| c.0);
     }
     tab.errors.truncate(errors);
     tab.call(
@@ -1555,6 +1651,7 @@ fn summarize(raw: &HtmlData, snap: &Snapshot, url: &str) -> (Rendered, Vec<Link>
     }
     out.phone = snap.phone.clone();
     out.load = snap.load.clone();
+    out.axe = snap.axe.clone();
     let links = new.into_iter().cloned().collect();
     (out, links)
 }
@@ -1801,6 +1898,19 @@ const CLICK_JS: &str = r#"(() => {
 
 /// Load the pictures that wait for scrolling; true once all have arrived or failed.
 const IMAGES_JS: &str = "[...document.images].slice(0, 300).map(i => { i.decoding = 'sync'; if (i.loading === 'lazy') i.loading = 'eager'; return i.complete; }).every(Boolean)";
+
+/// axe-core by Deque Systems, unchanged, under the Mozilla Public License 2.0.
+const AXE_CORE: &str = include_str!("../assets/axe-core/axe.min.js");
+
+/// Contrast is left out: it is always measured with rendering on, by a check of its own.
+const AXE_JS: &str = r#"axe.run(document, {
+  runOnly: {type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa']},
+  rules: {'color-contrast': {enabled: false}}, resultTypes: ['violations'], iframes: false,
+}).then(r => r.violations.map(v => ({
+  id: v.id, impact: v.impact || 'minor', help: v.help, count: v.nodes.length,
+  criteria: v.tags.map(t => /^wcag(\d)(\d)(\d+)$/.exec(t)).filter(Boolean).map(m => m.slice(1).join('.')),
+  samples: v.nodes.slice(0, 3).map(n => n.target.flat().join(' ').slice(0, 120)),
+})))"#;
 
 /// Starts collecting what the browser recorded since the page began to load. True once the
 /// pictures on the first screen are there.
@@ -2103,6 +2213,7 @@ mod tests {
         let snap = Snapshot {
             phone: None,
             load: None,
+            axe: None,
             desktop_jpg: None,
             phone_jpg: None,
             final_url: "https://e.com/".into(),
