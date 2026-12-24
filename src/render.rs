@@ -1431,6 +1431,7 @@ fn capture(
     };
     let mut tallest = measure(tab)?.max(expect);
     let mut jpg = String::new();
+    let mut stuck = false;
     // Some sites swap their content, or move it into a scroll box, a moment after loading. Go
     // again if the height changed around the picture, or most of the height seen before is gone.
     // Of several pictures the largest file wins: one taken during a change is mostly empty.
@@ -1471,16 +1472,25 @@ fn capture(
         // Chrome enlarges the window for the picture, and some sites rebuild themselves then.
         // With scripts paused they cannot.
         scripts(tab, false)?;
+        // Now and then Chrome never answers, mostly for a page of one screen. Asking again helps.
+        let limit = match stuck {
+            true => deadline,
+            false => deadline.min(Instant::now() + Duration::from_secs(8)),
+        };
         let shot = tab.call(
             "Page.captureScreenshot",
             json!({
                 "format": "jpeg", "quality": 70, "captureBeyondViewport": true,
                 "clip": {"x": 0, "y": 0, "width": width, "height": height.min(12_000.0), "scale": 1}
             }),
-            deadline,
+            limit,
             stop,
         );
         scripts(tab, true)?;
+        if !stuck && matches!(&shot, Err(e) if e == TIMEOUT) {
+            stuck = true;
+            continue;
+        }
         let shot = shot?;
         if let Some(data) = shot["data"].as_str().filter(|d| d.len() > jpg.len()) {
             jpg = data.to_string();
