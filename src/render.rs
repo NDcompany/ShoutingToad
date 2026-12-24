@@ -1278,10 +1278,14 @@ fn capture(
     stop: &AtomicBool,
 ) -> Result<(Vec<u8>, f64), String> {
     use base64::Engine;
-    /// Chrome can hang on a picture while another tab takes one, so only one tab does at a time.
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-    let mut deadline = Instant::now() + Duration::from_secs(30);
-    let measure = |tab: &mut Tab, deadline: Instant| -> Result<f64, String> {
+    // Chrome draws only the tab in front. In a hidden one sections do not fade in, and taking the
+    // picture can hang. So tabs take turns, and the 30 seconds start when it is this one's turn.
+    // Pictures are therefore not taken in parallel; that would need a browser per tab.
+    static IN_FRONT: Mutex<()> = Mutex::new(());
+    let _turn = IN_FRONT.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    tab.call("Page.bringToFront", json!({}), deadline, stop)?;
+    let measure = |tab: &mut Tab| -> Result<f64, String> {
         let js = "Math.max(innerHeight, document.documentElement.scrollHeight)";
         let h = tab.eval(js, false, deadline, stop)?;
         Ok(h.as_f64().unwrap_or(900.0))
@@ -1291,11 +1295,11 @@ fn capture(
         tab.call(
             "Emulation.setScriptExecutionDisabled",
             off,
-            Instant::now() + Duration::from_secs(10),
+            deadline + Duration::from_secs(5),
             stop,
         )
     };
-    let mut tallest = measure(tab, deadline)?.max(expect);
+    let mut tallest = measure(tab)?.max(expect);
     let mut jpg = String::new();
     // Some sites swap their content, or move it into a scroll box, a moment after loading. Go
     // again if the height changed around the picture, or most of the height seen before is gone.
@@ -1320,7 +1324,7 @@ fn capture(
         let to_top =
             "document.activeElement?.blur(); scrollTo({top: 0, left: 0, behavior: 'instant'})";
         tab.eval(to_top, false, deadline, stop)?;
-        let height = measure(tab, deadline)?;
+        let height = measure(tab)?;
         tallest = height.max(tallest);
         // Headers that react to scrolling need a moment to go back, too.
         let slice = Instant::now() + Duration::from_millis(300);
@@ -1329,17 +1333,13 @@ fn capture(
         let one_screen = height < 900.0 && attempt < 2;
         // The last attempt takes what is there: some pages really are that much shorter.
         let too_short = height * 2.0 < tallest && (attempt < 4 || !jpg.is_empty());
-        if one_screen || too_short || (measure(tab, deadline)? - height).abs() > 50.0 {
+        if one_screen || too_short || (measure(tab)? - height).abs() > 50.0 {
             let slice = Instant::now() + Duration::from_millis(if too_short { 1000 } else { 300 });
             tab.pump(slice, stop, |_| false)?;
             continue;
         }
         // Chrome enlarges the window for the picture, and some sites rebuild themselves then.
         // With scripts paused they cannot.
-        let waiting = Instant::now();
-        let turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        deadline += waiting.elapsed();
-        tab.call("Page.bringToFront", json!({}), deadline, stop)?;
         scripts(tab, false)?;
         let shot = tab.call(
             "Page.captureScreenshot",
@@ -1350,7 +1350,6 @@ fn capture(
             deadline,
             stop,
         );
-        drop(turn);
         scripts(tab, true)?;
         let shot = shot?;
         if let Some(data) = shot["data"].as_str().filter(|d| d.len() > jpg.len()) {
@@ -1358,7 +1357,7 @@ fn capture(
         }
         let slice = Instant::now() + Duration::from_millis(300);
         tab.pump(slice, stop, |_| false)?;
-        if (measure(tab, deadline)? - height).abs() <= 50.0 {
+        if (measure(tab)? - height).abs() <= 50.0 {
             break;
         }
     }
