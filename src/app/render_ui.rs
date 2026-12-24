@@ -24,7 +24,7 @@ pub(super) fn settings(ui: &mut egui::Ui, c: &mut Config) {
         });
         ui.checkbox(
             &mut c.phone,
-            "Also check each page on a phone screen (loads images, so it is slower)",
+            "Also check loading and the phone layout (loads images, so it is slower)",
         );
         match crate::render::find_browser(&c.browser_path) {
             Ok(p) => ui.label(
@@ -161,6 +161,25 @@ pub(super) fn rendered_tab(ui: &mut egui::Ui, p: &Page) {
             &r.click_no_keyboard,
             WARNING,
         );
+    }
+    if let Some(l) = &r.load {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(format!(
+                "Loading on this computer: largest element after {} ms · layout shift (CLS) {:.3}",
+                l.lcp_ms, l.cls
+            ))
+            .weak(),
+        );
+        let lcp = format!("{} {}", l.lcp, l.lcp_url);
+        let bad = l.lcp_lazy || l.lcp_background;
+        let color = if bad {
+            WARNING
+        } else {
+            ui.visuals().text_color()
+        };
+        list(ui, "Largest element on the first screen", &[lcp], color);
+        list(ui, "Moved while loading", &l.shifts, WARNING);
     }
     if let Some(m) = &r.phone {
         ui.add_space(6.0);

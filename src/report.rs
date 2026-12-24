@@ -822,6 +822,7 @@ pub fn render_details_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -
                 continue;
             };
             let phone = r.phone.as_ref();
+            let load = r.load.as_ref();
             let details: Vec<String> = match id {
                 "render.js_errors" => r.js_errors.clone(),
                 "a11y.low_contrast" => r.contrast.iter().map(|c| c.to_string()).collect(),
@@ -833,6 +834,16 @@ pub fn render_details_csv_to<W: io::Write>(w: W, crawl: &Crawl, audit: &Audit) -
                     .unwrap_or_default(),
                 "mobile.small_text" => phone
                     .map(|m| vec![format!("{}% of the text is under 12 px", m.small_text_pct)])
+                    .unwrap_or_default(),
+                "performance.layout_shift" => load
+                    .map(|l| {
+                        let mut v = vec![format!("CLS {:.3}", l.cls)];
+                        v.extend(l.shifts.iter().cloned());
+                        v
+                    })
+                    .unwrap_or_default(),
+                "performance.lcp_lazy" | "performance.lcp_background" => load
+                    .map(|l| vec![format!("{} {}", l.lcp, l.lcp_url)])
                     .unwrap_or_default(),
                 _ => continue,
             };

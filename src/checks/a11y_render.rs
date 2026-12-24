@@ -1,8 +1,8 @@
-//! Accessibility and phone layout checks measured in the rendered page (JavaScript rendering on;
-//! the phone ones also need `Config::phone`).
+//! Accessibility, loading and phone layout checks measured in the rendered page (JavaScript
+//! rendering on; the last two also need `Config::phone`, which loads the images).
 
 use super::*;
-use crate::render::{Phone, Rendered};
+use crate::render::{Load, Phone, Rendered};
 
 fn tested(p: &Page) -> Option<&Rendered> {
     if !ih(p) {
@@ -16,6 +16,13 @@ fn phone(p: &Page) -> Option<&Phone> {
         return None;
     }
     p.rendered.as_deref()?.phone.as_ref()
+}
+
+fn load(p: &Page) -> Option<&Load> {
+    if !ih(p) {
+        return None;
+    }
+    p.rendered.as_deref()?.load.as_ref()
 }
 
 pub fn add(v: &mut Vec<Check>) {
@@ -46,4 +53,18 @@ pub fn add(v: &mut Vec<Check>) {
         "More than 40% of the visible text is smaller than 12 pixels on a screen 390 pixels wide, so people have to zoom in to read it.",
         "Use at least 16 pixels for body text and 12 pixels for small print.",
         |p, _| phone(p).is_some_and(|m| m.small_text_pct > 40));
+
+    const S: &str = "Performance";
+    add!(v, "performance.layout_shift", S, Warning, Medium, "Content Moves While the Page Loads",
+        "Parts of the page moved while it loaded on a desktop screen (CLS above 0.1), so people lose their place or click the wrong thing. Measured once in the browser on this computer; Google uses the values of real visitors.",
+        "Set width and height on images, embeds and ads, keep room for anything added later, and load fonts so that they do not change the size of the text. The inspector lists what moved.",
+        |p, _| load(p).is_some_and(|l| l.cls > 0.1));
+    add!(v, "performance.lcp_lazy", S, Warning, Medium, "Largest Image Loads Lazily",
+        "The largest thing on the first screen is an image with loading=\"lazy\", so the browser waits until the layout is ready before it asks for the image. That delays Largest Contentful Paint.",
+        "Remove loading=\"lazy\" from images on the first screen and give the largest one fetchpriority=\"high\".",
+        |p, _| load(p).is_some_and(|l| l.lcp_lazy));
+    add!(v, "performance.lcp_background", S, Opportunity, Low, "Largest Image Is a CSS Background",
+        "The largest thing on the first screen is a CSS background image. The browser finds it only after the stylesheet has arrived, which delays Largest Contentful Paint.",
+        "Use an <img> element, or add <link rel=\"preload\" as=\"image\" fetchpriority=\"high\"> for the image.",
+        |p, _| load(p).is_some_and(|l| l.lcp_background));
 }

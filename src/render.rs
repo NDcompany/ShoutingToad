@@ -22,7 +22,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -75,6 +75,29 @@ pub struct Rendered {
     /// Layout at phone width; `None` when not asked for or not measured (no viewport tag).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phone: Option<Phone>,
+    /// How the page loaded; `None` when not asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub load: Option<Load>,
+}
+
+/// What the browser saw while the page loaded on the desktop. The time depends on this computer
+/// and on what else it is doing, so no check uses it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Load {
+    /// Largest Contentful Paint: when the largest text or image appeared, and which one it was.
+    pub lcp_ms: u32,
+    pub lcp: String,
+    /// The image's address, if it was one.
+    pub lcp_url: String,
+    /// That image waits for `loading="lazy"`.
+    pub lcp_lazy: bool,
+    /// That image is a CSS background.
+    pub lcp_background: bool,
+    /// Cumulative Layout Shift.
+    pub cls: f32,
+    /// What moved, largest shift first (capped at 5).
+    pub shifts: Vec<String>,
 }
 
 /// The page laid out on a screen 390 CSS pixels wide.
@@ -1107,6 +1130,7 @@ struct Snapshot {
     timed_out: bool,
     a11y: Option<A11yRaw>,
     phone: Option<Phone>,
+    load: Option<Load>,
     desktop_jpg: Option<Vec<u8>>,
     phone_jpg: Option<Vec<u8>>,
 }
@@ -1189,6 +1213,10 @@ fn render_in(
             |_| false,
         )?;
     }
+    let load = match phone.then(|| load_probe(tab, stop)) {
+        Some(Err(e)) if e == STOPPED => return Err(e),
+        r => r.and_then(Result::ok).flatten(),
+    };
     let snap_deadline = Instant::now() + Duration::from_secs(10);
     let v = tab.eval(SNAPSHOT_JS, false, snap_deadline, stop)?;
     let s: Value = serde_json::from_str(v.as_str().unwrap_or("{}")).unwrap_or_default();
@@ -1221,6 +1249,7 @@ fn render_in(
     };
     Ok(Snapshot {
         phone,
+        load,
         desktop_jpg,
         phone_jpg,
         final_url: s["url"].as_str().unwrap_or(url).to_string(),
@@ -1228,6 +1257,36 @@ fn render_in(
         timed_out,
         a11y: probed.is_ok().then_some(a11y),
     })
+}
+
+/// Bring the tab to the front, and keep it there until the guard is dropped. Chrome draws only
+/// the tab in front: in a hidden one pictures appear late, sections do not fade in and taking a
+/// screenshot can hang. So tabs take turns; doing this in parallel would need a browser per tab.
+fn to_front(tab: &mut Tab, stop: &AtomicBool) -> Result<MutexGuard<'static, ()>, String> {
+    static IN_FRONT: Mutex<()> = Mutex::new(());
+    let turn = IN_FRONT.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    tab.call("Page.bringToFront", json!({}), deadline, stop)?;
+    Ok(turn)
+}
+
+/// How the page loaded. Runs before anything scrolls, presses a key or changes the page.
+fn load_probe(tab: &mut Tab, stop: &AtomicBool) -> Result<Option<Load>, String> {
+    let _turn = to_front(tab, stop)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    // Pictures on the first screen that load late still count.
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        let done = tab.eval(FIRST_SCREEN_JS, false, deadline, stop)? == true;
+        // Also the time to draw them, once they are there.
+        let slice = Instant::now() + Duration::from_millis(300);
+        tab.pump(slice, stop, |_| false)?;
+        if done || Instant::now() > until {
+            break;
+        }
+    }
+    let v = tab.eval(LOAD_JS, false, deadline, stop)?;
+    Ok(serde_json::from_value(v).unwrap_or_default())
 }
 
 /// Wait until the page's pictures have arrived, for up to 3 s.
@@ -1278,13 +1337,8 @@ fn capture(
     stop: &AtomicBool,
 ) -> Result<(Vec<u8>, f64), String> {
     use base64::Engine;
-    // Chrome draws only the tab in front. In a hidden one sections do not fade in, and taking the
-    // picture can hang. So tabs take turns, and the 30 seconds start when it is this one's turn.
-    // Pictures are therefore not taken in parallel; that would need a browser per tab.
-    static IN_FRONT: Mutex<()> = Mutex::new(());
-    let _turn = IN_FRONT.lock().unwrap_or_else(|e| e.into_inner());
+    let _turn = to_front(tab, stop)?;
     let deadline = Instant::now() + Duration::from_secs(30);
-    tab.call("Page.bringToFront", json!({}), deadline, stop)?;
     let measure = |tab: &mut Tab| -> Result<f64, String> {
         let js = "Math.max(innerHeight, document.documentElement.scrollHeight)";
         let h = tab.eval(js, false, deadline, stop)?;
@@ -1500,6 +1554,7 @@ fn summarize(raw: &HtmlData, snap: &Snapshot, url: &str) -> (Rendered, Vec<Link>
         out.contrast = fails;
     }
     out.phone = snap.phone.clone();
+    out.load = snap.load.clone();
     let links = new.into_iter().cloned().collect();
     (out, links)
 }
@@ -1747,6 +1802,64 @@ const CLICK_JS: &str = r#"(() => {
 /// Load the pictures that wait for scrolling; true once all have arrived or failed.
 const IMAGES_JS: &str = "[...document.images].slice(0, 300).map(i => { i.decoding = 'sync'; if (i.loading === 'lazy') i.loading = 'eager'; return i.complete; }).every(Boolean)";
 
+/// Starts collecting what the browser recorded since the page began to load. True once the
+/// pictures on the first screen are there.
+const FIRST_SCREEN_JS: &str = r#"(() => {
+  if (!globalThis.__stLoad) {
+    globalThis.__stLoad = ['largest-contentful-paint', 'layout-shift'].map(type => {
+      const got = [], o = new PerformanceObserver(l => got.push(...l.getEntries()));
+      o.observe({type, buffered: true});
+      return [got, o];
+    });
+  }
+  return [...document.images].slice(0, 300).every(i => {
+    const r = i.getBoundingClientRect();
+    return i.complete || r.top >= innerHeight || r.bottom <= 0 || !r.width;
+  });
+})()"#;
+
+/// The largest element, and the layout shifts. CLS is the worst burst of shifts: at most 1 s
+/// between two of them and 5 s in all, without those that follow a click or a key.
+const LOAD_JS: &str = r#"(() => {
+  const [lcps, shifts] = globalThis.__stLoad.map(([got, o]) => { got.push(...o.takeRecords()); o.disconnect(); return got; });
+  delete globalThis.__stLoad;
+  const label = n => {
+    const e = n && (n.nodeType === 1 ? n : n.parentElement);
+    if (!e) return '';
+    const text = (e.getAttribute('alt') || e.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 50);
+    return '<' + e.tagName.toLowerCase() + (e.id ? ' id="' + e.id + '"' : '') + (typeof e.className === 'string' && e.className ? ' class="' + e.className.slice(0, 40) + '"' : '') + '> ' + text;
+  };
+  const out = {lcp_ms: 0, lcp: '', lcp_url: '', lcp_lazy: false, lcp_background: false, cls: 0, shifts: []};
+  const l = lcps[lcps.length - 1];
+  if (l) {
+    out.lcp_ms = Math.round(l.startTime);
+    out.lcp = l.element ? label(l.element) : '(no longer on the page)';
+    out.lcp_url = /^https?:/.test(l.url) ? l.url.slice(0, 500) : '';
+    const img = l.element && l.element.tagName === 'IMG';
+    out.lcp_lazy = !!img && l.element.loading === 'lazy';
+    out.lcp_background = !!out.lcp_url && !!l.element && !/^(IMG|VIDEO|IMAGE|SVG)$/i.test(l.element.tagName);
+  }
+  let start = -1e9, last = -1e9, sum = 0;
+  const own = shifts.filter(s => !s.hadRecentInput);
+  for (const s of own) {
+    if (s.startTime - last > 1000 || s.startTime - start > 5000) { start = s.startTime; sum = 0; }
+    last = s.startTime;
+    sum += s.value;
+    out.cls = Math.max(out.cls, sum);
+  }
+  const seen = new Set();
+  for (const s of own.sort((a, b) => b.value - a.value)) {
+    for (const q of s.sources || []) {
+      const name = label(q.node);
+      if (!name || seen.has(name) || out.shifts.length >= 5) continue;
+      seen.add(name);
+      const dy = Math.round(q.currentRect.top - q.previousRect.top), dx = Math.round(q.currentRect.left - q.previousRect.left);
+      out.shifts.push(name + ' (' + (dy || dx ? 'moved ' + (Math.abs(dy) >= Math.abs(dx) ? Math.abs(dy) + ' px ' + (dy > 0 ? 'down' : 'up') : Math.abs(dx) + ' px sideways') : 'changed size') + ')');
+    }
+  }
+  return out;
+})()"#;
+
 /// Phone layout: what makes the page scroll sideways, tap targets that fail WCAG 2.5.8 (24 by 24
 /// pixels, or enough room around them; links inside a sentence and browser-drawn checkboxes are
 /// exempt) and the share of small text. `null` without a viewport tag: phones then draw the
@@ -1989,6 +2102,7 @@ mod tests {
         );
         let snap = Snapshot {
             phone: None,
+            load: None,
             desktop_jpg: None,
             phone_jpg: None,
             final_url: "https://e.com/".into(),
