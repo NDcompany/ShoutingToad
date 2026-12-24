@@ -1279,20 +1279,30 @@ fn render_in(
     let (desktop_jpg, height) = match shots.then(|| capture(tab, 1366, 0.0, stop)) {
         Some(Err(e)) if e == STOPPED => return Err(e),
         Some(Ok((jpg, height))) => (Some(jpg), height),
-        _ => (None, 0.0),
+        Some(Err(e)) => {
+            if !stop.load(Ordering::Relaxed) {
+                eprintln!("warning: no desktop picture of {url}: {e}");
+            }
+            (None, 0.0)
+        }
+        None => (None, 0.0),
     };
-    let mut phone_jpg = None;
+    let mut phone_jpg = Err("the phone check failed".to_string());
     let jpg = shots.then_some((&mut phone_jpg, height));
     let phone = match phone.then(|| phone_probe(tab, jpg, stop)) {
         Some(Err(e)) if e == STOPPED => return Err(e),
         r => r.and_then(Result::ok).flatten(),
     };
+    let stopped = stop.load(Ordering::Relaxed);
+    if let (true, Err(e)) = (shots && !stopped, &phone_jpg) {
+        eprintln!("warning: no phone picture of {url}: {e}");
+    }
     Ok(Snapshot {
         phone,
         load,
         axe,
         desktop_jpg,
-        phone_jpg,
+        phone_jpg: phone_jpg.ok(),
         final_url: s["url"].as_str().unwrap_or(url).to_string(),
         html: s["html"].as_str().unwrap_or("").to_string(),
         timed_out,
@@ -1481,7 +1491,8 @@ fn capture(
             break;
         }
     }
-    tab.eval(REROLL_JS, false, deadline, stop)?;
+    // Fails on pages that replace built-in functions; the picture is good all the same.
+    let _ = tab.eval(REROLL_JS, false, deadline, stop);
     if jpg.is_empty() {
         return Err("The page kept changing".into());
     }
@@ -1495,7 +1506,7 @@ fn capture(
 /// `jpg` is where the picture goes, if one is wanted, and the page's height on the desktop.
 fn phone_probe(
     tab: &mut Tab,
-    jpg: Option<(&mut Option<Vec<u8>>, f64)>,
+    jpg: Option<(&mut Result<Vec<u8>, String>, f64)>,
     stop: &AtomicBool,
 ) -> Result<Option<Phone>, String> {
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1521,7 +1532,7 @@ fn phone_probe(
         r = measure(1000);
     }
     if let Some((jpg, height)) = jpg {
-        *jpg = capture(tab, 390, height, stop).ok().map(|c| c.0);
+        *jpg = capture(tab, 390, height, stop).map(|c| c.0);
     }
     tab.errors.truncate(errors);
     tab.call(

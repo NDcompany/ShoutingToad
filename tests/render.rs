@@ -362,6 +362,12 @@ fn renders_js_site_compares_raw_and_rendered_and_cleans_up() {
 
     // every page has a desktop and a phone picture, as tall as the page (up to 12,000 px)
     let index = std::fs::read_to_string(shots.join("index.csv")).unwrap();
+    for row in index.lines() {
+        assert!(
+            !row.ends_with(',') && !row.contains(",,"),
+            "no picture: {row}"
+        );
+    }
     // the second page scrolls inside a box, not as a whole
     for (page, heights) in [
         ("/phone-image", 9000..=12_000),
