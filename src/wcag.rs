@@ -251,7 +251,7 @@ fn axe_section(crawl: &Crawl) -> String {
         format!("<table><thead><tr><th>Rule</th><th>WCAG</th><th>Impact</th><th class=num>Pages</th><th class=num>Elements</th><th>First page</th></tr></thead><tbody>{rows}</tbody></table>")
     };
     format!(
-        "<h2>Rules failed in axe-core</h2>\n<p class=muted>axe-core by Deque Systems ran its rules for WCAG level A and AA on {} page{}. These results are not part of the table of success criteria above.</p>\n{table}\n",
+        "<h2>Rules failed in axe-core</h2>\n<p class=muted>axe-core by Deque Systems ran its rules for WCAG level A and AA on {} page{}. These results are not part of the table of success criteria above; some rules belong to criteria that are not in it.</p>\n{table}\n",
         ran.len(),
         if ran.len() == 1 { "" } else { "s" }
     )
@@ -369,7 +369,7 @@ footer {{ margin-top:40px; padding-top:12px; border-top:1px solid #d1d9e0; color
 <h1>Accessibility starter report (WCAG 2.2 / EAA)</h1>
 <div class="sub">{site} · {date} · {html_pages} HTML pages tested</div>
 <div class="note"><strong>Automated testing covers only part of WCAG. Manual testing is required.</strong>{note}</div>
-<p>The European Accessibility Act (EAA) refers to the harmonised standard EN 301 549, whose web requirements are the WCAG Level A and AA success criteria. This report relates ShoutingToad's automated checks to {covered} of the {total} Level A and AA success criteria in WCAG 2.2; the other {uncovered} cannot be checked by this tool at all. Failures found: <strong>{failing_criteria}</strong> of the {covered} criteria checked.</p>
+<p>The European Accessibility Act (EAA) refers to the harmonised standard EN 301 549, whose web requirements are the WCAG Level A and AA success criteria. This report relates ShoutingToad's automated checks to {covered} of the {total} Level A and AA success criteria in WCAG 2.2; the other {uncovered} are outside these checks and need manual testing. Failures found: <strong>{failing_criteria}</strong> of the {covered} criteria checked.</p>
 <p class="muted">{render_note}</p>
 <h2>Success criteria with automated checks</h2>
 <table><thead><tr><th>Success criterion</th><th>Level</th><th>Result</th><th class=num>Pages tested</th><th class=num>Passed</th><th class=num>Failed</th><th>Related checks</th></tr></thead><tbody>{table}</tbody></table>
