@@ -22,7 +22,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -1259,14 +1259,27 @@ fn render_in(
     })
 }
 
+/// Bring the tab to the front, and keep it there until the guard is dropped. Chrome draws only
+/// the tab in front: in a hidden one pictures appear late, sections do not fade in and taking a
+/// screenshot can hang. So tabs take turns; doing this in parallel would need a browser per tab.
+fn to_front(tab: &mut Tab, stop: &AtomicBool) -> Result<MutexGuard<'static, ()>, String> {
+    static IN_FRONT: Mutex<()> = Mutex::new(());
+    let turn = IN_FRONT.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    tab.call("Page.bringToFront", json!({}), deadline, stop)?;
+    Ok(turn)
+}
+
 /// How the page loaded. Runs before anything scrolls, presses a key or changes the page.
 fn load_probe(tab: &mut Tab, stop: &AtomicBool) -> Result<Option<Load>, String> {
+    let _turn = to_front(tab, stop)?;
     let deadline = Instant::now() + Duration::from_secs(5);
     // Pictures on the first screen that load late still count.
     let until = Instant::now() + Duration::from_secs(2);
     loop {
         let done = tab.eval(FIRST_SCREEN_JS, false, deadline, stop)? == true;
-        let slice = Instant::now() + Duration::from_millis(200);
+        // Also the time to draw them, once they are there.
+        let slice = Instant::now() + Duration::from_millis(300);
         tab.pump(slice, stop, |_| false)?;
         if done || Instant::now() > until {
             break;
@@ -1324,13 +1337,8 @@ fn capture(
     stop: &AtomicBool,
 ) -> Result<(Vec<u8>, f64), String> {
     use base64::Engine;
-    // Chrome draws only the tab in front. In a hidden one sections do not fade in, and taking the
-    // picture can hang. So tabs take turns, and the 30 seconds start when it is this one's turn.
-    // Pictures are therefore not taken in parallel; that would need a browser per tab.
-    static IN_FRONT: Mutex<()> = Mutex::new(());
-    let _turn = IN_FRONT.lock().unwrap_or_else(|e| e.into_inner());
+    let _turn = to_front(tab, stop)?;
     let deadline = Instant::now() + Duration::from_secs(30);
-    tab.call("Page.bringToFront", json!({}), deadline, stop)?;
     let measure = |tab: &mut Tab| -> Result<f64, String> {
         let js = "Math.max(innerHeight, document.documentElement.scrollHeight)";
         let h = tab.eval(js, false, deadline, stop)?;
