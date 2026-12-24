@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.4.0
+
+See what moves while a page loads, and run axe-core's accessibility rules on every page. 484 checks.
 
 ### Added
 
