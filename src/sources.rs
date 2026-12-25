@@ -540,6 +540,9 @@ pub fn check(texts: &[(String, Vec<Claim>)], timeout: u64) -> Result<Vec<Row>, S
                             .entry(p.url.as_str())
                             .or_insert_with(|| Source::new(&p.custom_extract[0]));
                         match s.look(&c.what) {
+                            Found::No if p.status_text.ends_with(crate::backend::INCOMPLETE) => {
+                                Found::Unread("its download broke off".into())
+                            }
                             Found::No if s.empty() => {
                                 Found::Unread("almost no text without JavaScript".into())
                             }
