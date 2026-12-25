@@ -221,7 +221,11 @@ On Linux, install the windowing libraries first: `sudo apt install libxcb-render
 
 ## Contributing
 
-Bug reports and pull requests are welcome. Please open an [issue](https://github.com/NDcompany/ShoutingToad/issues) describing the problem, with the URL or a small HTML sample if a check misbehaves. Run `cargo fmt`, `cargo clippy --all-targets` and `cargo test` before sending a pull request.
+Bug reports, rules, translations, testing and code are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) shows how to start, and the [good first issues](https://github.com/NDcompany/ShoutingToad/contribute) say which file to open and how to test. If a check got it wrong, [open an issue](https://github.com/NDcompany/ShoutingToad/issues/new/choose) with the URL or a small HTML sample.
+
+## Contributors
+
+People who have helped, listed with their permission. The list starts empty: [be the first](CONTRIBUTING.md).
 
 ## License
 
