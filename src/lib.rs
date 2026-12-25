@@ -2,6 +2,7 @@
 pub mod ai;
 pub mod ai_search;
 pub mod ailabel;
+pub mod alttext;
 pub mod app;
 pub mod archive;
 pub mod audit;

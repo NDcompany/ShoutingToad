@@ -125,6 +125,7 @@ impl App {
                 "list" => self.show_list = true,
                 "ai_settings" => self.show_ai_settings = true,
                 "ai_writer" => self.show_ai_writer = true,
+                "alt_text" => self.open_alt(),
                 "links" => {
                     self.opportunities = ai::link_opportunities(&self.crawl);
                     self.show_links = true;

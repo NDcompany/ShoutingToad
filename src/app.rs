@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 mod a11y_ui;
 mod ai_search;
+mod alt_ui;
 mod compare;
 mod cwv_ui;
 mod migrate;
@@ -216,6 +217,7 @@ pub struct App {
     migrate_ui: migrate::MigrateUi,
     rule_packs: rules::RulesUi,
     cwv: cwv_ui::CwvState,
+    alt: alt_ui::AltState,
     scene: scene::Scene,
     /// The crawl changed since it was last saved or opened.
     unsaved: bool,
@@ -361,6 +363,7 @@ impl App {
             migrate_ui: Default::default(),
             rule_packs: Default::default(),
             cwv: Default::default(),
+            alt: Default::default(),
             scene: Default::default(),
             unsaved: false,
             pending: None,
@@ -469,6 +472,7 @@ impl App {
                 self.selected = None;
                 self.selected_check = None;
                 self.suggestions.clear();
+                self.reset_alt();
                 self.opportunities.clear();
                 self.rows_dirty = true;
                 self.view = View::Overview;
@@ -509,6 +513,7 @@ impl App {
         self.selected = None;
         self.selected_check = None;
         self.suggestions.clear();
+        self.reset_alt();
         self.opportunities.clear();
         self.rows_dirty = true;
         self.view = View::Overview;
@@ -1229,6 +1234,13 @@ impl App {
                         .clicked()
                     {
                         self.show_ai_writer = true;
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(has, egui::Button::new("Picture description writer…"))
+                        .clicked()
+                    {
+                        self.open_alt();
                         ui.close_menu();
                     }
                     if ui
@@ -2256,6 +2268,7 @@ impl App {
         self.ai_search_dialog(ctx);
         self.rule_packs_dialog(ctx);
         self.cwv_dialog(ctx);
+        self.alt_dialog(ctx);
     }
 
     fn config_dialog(&mut self, ctx: &egui::Context) {

@@ -1066,6 +1066,37 @@ pub fn hreflang_csv_to<W: io::Write>(w: W, rows: &[HreflangRow]) -> io::Result<W
     out.finish()
 }
 
+pub fn alt_text_csv(s: &[crate::alttext::AltSuggestion]) -> String {
+    let mut out = row(&cells![
+        "Image",
+        "First Page",
+        "Pages",
+        "Reason",
+        "Current Alt Text",
+        "Suggested Alt Text",
+        "Length",
+        "Note"
+    ]);
+    for x in s {
+        let note = match &x.error {
+            Some(e) => e.as_str(),
+            None if x.alt.is_empty() => "Looks decorative: use alt=\"\"",
+            None => "",
+        };
+        out.push_str(&row(&cells![
+            x.image,
+            x.page,
+            x.pages,
+            x.reason,
+            x.current,
+            x.alt,
+            x.alt.chars().count(),
+            note
+        ]));
+    }
+    out
+}
+
 pub fn suggestions_csv(s: &[Suggestion]) -> String {
     let mut out = row(&cells![
         "Address",
