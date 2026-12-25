@@ -95,6 +95,8 @@ pub struct Config {
     pub tech: bool,
     /// Extract role email addresses, social profiles, and company IDs on HTML pages.
     pub contacts: bool,
+    /// Download every picture and read whether it carries an AI label (see [`crate::ailabel`]).
+    pub ai_labels: bool,
     /// Extra technology fingerprints TOML file; empty = built-in only.
     pub fingerprints: String,
     /// Folder created by `--save-html` to replay instead of fetching live; empty = off.
@@ -161,6 +163,7 @@ impl Default for Config {
             follow_hreflang: false,
             tech: true,
             contacts: false,
+            ai_labels: false,
             fingerprints: String::new(),
             from_store: String::new(),
             wayback: String::new(),
@@ -1837,8 +1840,12 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
         Source::Image | Source::Script | Source::Stylesheet
     );
     let full_fetch = internal && !is_resource;
+    // A label sits inside the file, so the headers are not enough.
+    let read_label = sh.cfg.ai_labels && job.source == Source::Image;
     let result = if full_fetch {
         fetch(sh, &job.url, false, HTML_LIMIT)
+    } else if read_label {
+        fetch_as(sh, &job.url, false, RESOURCE_LIMIT, ACCEPT_IMAGE)
     } else {
         // Status-only check. Some servers reject HEAD, so fall back to GET.
         // Some servers answer HEAD wrongly (404/405/403), so confirm any error with GET.
@@ -1878,6 +1885,13 @@ fn process(sh: &Shared, job: &Job) -> (Page, Vec<Job>) {
         }
     };
     fill_response(&mut page, &resp, &url);
+    if read_label && resp.status == 200 && page.kind() == "Image" {
+        page.ai_label = Some(if resp.body.len() >= RESOURCE_LIMIT {
+            "Not read (over 25 MB)".into()
+        } else {
+            crate::ailabel::read(&resp.body)
+        });
+    }
     page.archive_url = header(&resp.headers, ARCHIVE_URL_HEADER);
     page.archive_timestamp = header(&resp.headers, ARCHIVE_TIMESTAMP_HEADER);
     // Only statuses a bot check answers with: a contact form with reCAPTCHA on a 404 page is

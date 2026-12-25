@@ -1553,3 +1553,35 @@ fn checkpoint_round_trip() {
 
     let _ = std::fs::remove_file(&cp_path);
 }
+
+#[test]
+fn ai_labels_are_read_from_picture_files_only_when_asked() {
+    const LABEL: &str = "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia";
+    let build = |b: &str| {
+        let imgs = r#"<img src="/ai.png" alt="A toad"><img src="/plain.png" alt="A pond"><img src="/gone.png" alt="Gone">"#;
+        site(
+            b,
+            &[("/", Doc::good(b, "/", "Pictures").body(imgs))],
+            vec![
+                (
+                    "/ai.png",
+                    file("image/png", format!("..<x:xmpmeta>{LABEL}</x:xmpmeta>")),
+                ),
+                ("/plain.png", file("image/png", "..")),
+            ],
+        )
+    };
+    for on in [true, false] {
+        let srv = Server::start(|b, _, _| build(b));
+        let mut cfg = config();
+        cfg.ai_labels = on;
+        let c = crawl(&[srv.url("/")], false, cfg);
+        let label = |path: &str| get(&c, &srv, path).unwrap().ai_label.as_deref();
+        assert_eq!(label("/ai.png"), on.then_some("AI-generated"));
+        assert_eq!(label("/plain.png"), on.then_some("No label"));
+        assert_eq!(label("/gone.png"), None, "an error page is not a picture");
+        let csv = shouting_toad::report::images_csv(&c);
+        assert!(csv.lines().next().unwrap().contains("AI Label"), "{csv}");
+        assert_eq!(csv.contains("AI-generated"), on, "{csv}");
+    }
+}

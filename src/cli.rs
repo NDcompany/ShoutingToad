@@ -120,6 +120,8 @@ const OPT_CRAWL_TAIL: &str =
     --fingerprints <FILE>  Extra technology fingerprints (TOML, see rules/fingerprints.toml); an entry with a built-in id replaces it
     --no-tech  Skip technology detection
     --contacts              Extract published role email addresses, social profiles and company IDs (writes contacts.csv)
+    --ai-labels             Download every picture and read whether it says it was made or edited with AI
+                            (IPTC source type, C2PA content credentials); adds a column to images.csv
     --format <csv|ndjson|both>  csv (default) writes the CSV and HTML reports; ndjson writes pages.ndjson, one JSON object per URL (see docs/ndjson.md); both writes all
     --exports <LIST>  Files to write, comma-separated: report, issues, issue_urls, internal, inlinks, outlinks, images, redirects, ai_bots, accessibility, crawl, retry_pass, robots, hosts, tech, contacts, schema, hreflang, render_details, or all (default all; list mode over 5,000 URLs leaves out inlinks, outlinks and images)
     --timings  Print how long each report file took to write
@@ -590,6 +592,7 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
             "--fingerprints" => cfg.fingerprints = val("--fingerprints")?,
             "--no-tech" => cfg.tech = false,
             "--contacts" => cfg.contacts = true,
+            "--ai-labels" => cfg.ai_labels = true,
             "--urls" => {
                 if !list_mode {
                     return Err("--urls works with list only".into());
@@ -630,6 +633,12 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
         // come back "not found", and each one would cost the archive two requests.
         cfg.check_external = false;
         cfg.check_resources = false;
+    }
+    if cfg.ai_labels && !cfg.check_resources {
+        return Err(
+            "--ai-labels reads live pictures: it does not work with --no-resources or an archive"
+                .into(),
+        );
     }
     if (has_wayback || has_cc) && cfg.threads > 1 {
         let flag = if has_wayback {
@@ -1229,6 +1238,14 @@ pub(crate) fn crawl_cmd(args: &[String]) -> Result<i32, String> {
     }
     if let Some(r) = &crawl.site.ai_bots {
         println!("{}", crate::ai_search::summary(r));
+    }
+    let labels = || crawl.pages.iter().filter_map(|p| p.ai_label.as_deref());
+    if labels().next().is_some() {
+        println!(
+            "AI labels: {} of {} pictures say they were made or edited with AI (AI Label column in images.csv). A picture without a label can still be AI-made.",
+            labels().filter(|l| crate::ailabel::is_ai(l)).count(),
+            labels().count()
+        );
     }
     println!("Reports written to {}", out.display());
     if left_out {
