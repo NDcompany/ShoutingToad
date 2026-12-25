@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.1
+
+### Fixed
+
+- `--screenshots`: on a busy computer, a section that fades in could be empty in the picture, more often in 1.4.0 than before. The program now waits at every step until Chrome has drawn the page.
+- `--screenshots`: the phone picture could still stop after the first screen on a site that takes long to rebuild itself. The page now gets 15 seconds to come back, instead of about 7.
+
 ## 1.4.0
 
 See what moves while a page loads, and run axe-core's accessibility rules on every page. 484 checks.

@@ -111,7 +111,7 @@ console.error('fixture boom');
         page(
             "<h1>Rebuilds</h1><div id=\"all\" style=\"height:5000px\">Tall</div>\
              <script>let w = innerWidth; addEventListener('resize', () => { if (innerWidth === w) return; w = innerWidth;\
-             all.style.display = 'none'; setTimeout(() => all.style.display = '', 3500); });</script>",
+             all.style.display = 'none'; setTimeout(() => all.style.display = '', 12000); });</script>",
             &format!("<title>Page that rebuilds itself</title><link rel=\"canonical\" href=\"{base}/rebuilds\">"),
         ),
     );
