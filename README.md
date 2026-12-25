@@ -39,6 +39,7 @@
 - **Reports and exports.** A self-contained HTML audit report you can print to PDF, plus CSV exports of every URL, issue, inlink, outlink, image and redirect chain.
 - **Save and reopen crawls** as `.shoutingtoad` files.
 - **Crawl comparison.** Compare any two crawls: new, fixed and persisting findings per check, added and removed URLs, and changed status, indexability, titles, descriptions, H1s, canonicals, meta robots and word counts, with the health score change.
+- **Picture descriptions.** `alt-text` suggests alt text for pictures that have none, with a vision model on your own computer (free) or your own OpenAI, Anthropic or Gemini key. Read each suggestion before you use it.
 - **AI labels in pictures.** `--ai-labels` reads each picture file and shows which ones say they were made or edited with AI (IPTC source type and C2PA content credentials). Handy before a product feed goes out, or to see whether your CMS removed the label.
 - **Archived pages.** Lists, downloads and audits Wayback Machine captures, and audits WARC files and Common Crawl records, with the same checks as a live crawl.
 - **Built for long runs.** Waits out rate limits per host, retries at the end, resumes after a stop, and can write one JSON object per URL while it runs.
@@ -105,6 +106,7 @@ shouting-toad list urls.txt --wayback 2020 --out archived
 shouting-toad scan https://example.com --json
 shouting-toad sample report/crawl.shoutingtoad --where "Status Code=404" --recheck
 shouting-toad page-data report/crawl.shoutingtoad --gsc Pages.csv --ga4 ga4.csv --out page-data.csv
+shouting-toad alt-text report/crawl.shoutingtoad --ai-url http://localhost:11434/v1 --model qwen3.5:4b
 shouting-toad --help            # or --help after any command
 ```
 

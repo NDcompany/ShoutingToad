@@ -415,16 +415,41 @@ fn anthropic_fallbacks(model: &str) -> bool {
     .contains(&model)
 }
 
+/// A picture to send along with a prompt.
+pub struct Picture {
+    pub mime: &'static str,
+    pub data: Vec<u8>,
+}
+
 /// Send one prompt to the configured provider and return the reply text.
 pub fn complete(cfg: &AiConfig, system: &str, user: &str) -> Result<String, String> {
+    complete_with(cfg, system, user, None)
+}
+
+/// [`complete`], with a picture the model should look at.
+pub fn complete_with(
+    cfg: &AiConfig,
+    system: &str,
+    user: &str,
+    picture: Option<&Picture>,
+) -> Result<String, String> {
+    use base64::prelude::{Engine, BASE64_STANDARD};
+    let picture = picture.map(|p| (p.mime, BASE64_STANDARD.encode(&p.data)));
     let http = client()?;
     match cfg.provider {
         Provider::Offline => Err("No AI provider selected".into()),
         Provider::OpenAiCompatible => {
             let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+            let content = match &picture {
+                Some((mime, data)) => json!([
+                    {"type": "image_url", "image_url": {"url": format!("data:{mime};base64,{data}")}},
+                    {"type": "text", "text": user},
+                ]),
+                None => json!(user),
+            };
             let mut req = http.post(url).json(&json!({
                 "model": cfg.model,
-                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}],
             }));
             if !cfg.api_key.trim().is_empty() {
                 req = req.bearer_auth(cfg.api_key.trim());
@@ -442,11 +467,18 @@ pub fn complete(cfg: &AiConfig, system: &str, user: &str) -> Result<String, Stri
                 .ok_or_else(|| "The response contained no text".into())
         }
         Provider::Anthropic => {
+            let content = match &picture {
+                Some((mime, data)) => json!([
+                    {"type": "image", "source": {"type": "base64", "media_type": mime, "data": data}},
+                    {"type": "text", "text": user},
+                ]),
+                None => json!(user),
+            };
             let mut body = json!({
                 "model": cfg.model,
                 "max_tokens": 4000,
                 "system": system,
-                "messages": [{"role": "user", "content": user}],
+                "messages": [{"role": "user", "content": content}],
             });
             let mut req = http
                 .post("https://api.anthropic.com/v1/messages")
@@ -489,12 +521,16 @@ pub fn complete(cfg: &AiConfig, system: &str, user: &str) -> Result<String, Stri
                 "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
                 cfg.model.trim()
             );
+            let mut parts = vec![json!({"text": user})];
+            if let Some((mime, data)) = &picture {
+                parts.insert(0, json!({"inlineData": {"mimeType": mime, "data": data}}));
+            }
             let resp = http
                 .post(url)
                 .header("x-goog-api-key", cfg.api_key.trim())
                 .json(&json!({
                     "systemInstruction": {"parts": [{"text": system}]},
-                    "contents": [{"role": "user", "parts": [{"text": user}]}],
+                    "contents": [{"role": "user", "parts": parts}],
                     "generationConfig": {"responseMimeType": "application/json"},
                 }))
                 .send()

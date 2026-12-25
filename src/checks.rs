@@ -259,6 +259,31 @@ fn double_encoded(s: &str) -> bool {
 /// File name of an image without extension, size/density suffixes and theme
 /// variants, so logo-light-96.webp, logo-dark-96.webp and logo.png?width=300 all
 /// count as the same picture.
+/// Alt text that says nothing: "image", "photo", "banner"…
+pub fn generic_alt(a: &str) -> bool {
+    [
+        "image",
+        "img",
+        "photo",
+        "picture",
+        "pic",
+        "graphic",
+        "icon",
+        "untitled",
+        "placeholder",
+        "banner",
+    ]
+    .contains(&a.trim().to_lowercase().as_str())
+}
+
+/// Alt text that is a file name, usually filled in by a CMS.
+pub fn filename_alt(a: &str) -> bool {
+    let l = a.trim().to_lowercase();
+    [".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".avif"]
+        .iter()
+        .any(|e| l.ends_with(e))
+}
+
 fn image_stem(u: &str) -> String {
     const VARIANT: &[&str] = &[
         "light", "dark", "white", "black", "mobile", "desktop", "retina", "small", "large",
@@ -2098,21 +2123,10 @@ fn images(v: &mut Vec<Check>) {
         "Generic Alt Text",
         "Alt text such as 'image' or 'photo' adds no information.",
         "Describe what the image shows.",
-        |p, _| hd(p).is_some_and(
-            |h| h.images.iter().any(|i| i.alt.as_deref().is_some_and(|a| [
-                "image",
-                "img",
-                "photo",
-                "picture",
-                "pic",
-                "graphic",
-                "icon",
-                "untitled",
-                "placeholder",
-                "banner"
-            ]
-            .contains(&a.trim().to_lowercase().as_str())))
-        )
+        |p, _| hd(p).is_some_and(|h| h
+            .images
+            .iter()
+            .any(|i| i.alt.as_deref().is_some_and(generic_alt)))
     );
     add!(
         v,
@@ -2123,14 +2137,10 @@ fn images(v: &mut Vec<Check>) {
         "File Name Used as Alt Text",
         "Alt text that is a file name (for example IMG_1234.jpg), usually filled in by a CMS.",
         "Write a real description.",
-        |p, _| hd(p).is_some_and(
-            |h| h.images.iter().any(|i| i.alt.as_deref().is_some_and(|a| {
-                let l = a.trim().to_lowercase();
-                [".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".avif"]
-                    .iter()
-                    .any(|e| l.ends_with(e))
-            }))
-        )
+        |p, _| hd(p).is_some_and(|h| h
+            .images
+            .iter()
+            .any(|i| i.alt.as_deref().is_some_and(filename_alt)))
     );
     add!(
         v,
