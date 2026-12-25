@@ -1403,6 +1403,18 @@ const REROLL_JS: &str = r#"(() => {
   document.querySelectorAll('[data-st-box]').forEach(e => e.removeAttribute('data-st-box'));
 })()"#;
 
+/// Wait until Chrome has drawn the page twice, or a second has passed.
+fn drawn(tab: &mut Tab, stop: &AtomicBool) -> bool {
+    let frames = "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(1))))";
+    tab.call(
+        "Runtime.evaluate",
+        json!({"expression": frames, "awaitPromise": true}),
+        Instant::now() + Duration::from_secs(1),
+        stop,
+    )
+    .is_ok()
+}
+
 /// The page from top to bottom as a JPEG, `width` pixels wide and at most 12,000 tall. Scrolls
 /// through it first: many pages show their sections only once they are reached. `expect` is the
 /// height the page had at another width, or 0. Also returns the greatest height seen.
@@ -1432,10 +1444,13 @@ fn capture(
     let mut tallest = measure(tab)?.max(expect);
     let mut jpg = String::new();
     let mut stuck = 0;
+    let mut undrawn = 0;
+    let patience = Instant::now() + Duration::from_secs(15);
     // Some sites swap their content, or move it into a scroll box, a moment after loading. Go
     // again if the height changed around the picture, or most of the height seen before is gone.
     // Of several pictures the largest file wins: one taken during a change is mostly empty.
-    for attempt in 0..5 {
+    let mut attempt = 0;
+    while attempt < 5 {
         for _ in 0..40 {
             tab.eval(UNROLL_JS, false, deadline, stop)?;
             let more = tab.eval(
@@ -1446,6 +1461,11 @@ fn capture(
             )?;
             let slice = Instant::now() + Duration::from_millis(80);
             tab.pump(slice, stop, |_| false)?;
+            // Sections notice that they are reached when the page is drawn. On a busy computer
+            // that can take longer than the time above.
+            if undrawn < 3 && !drawn(tab, stop) {
+                undrawn += 1;
+            }
             if more != true {
                 break;
             }
@@ -1462,23 +1482,21 @@ fn capture(
         tab.pump(slice, stop, |_| false)?;
         // A page of one screen is rare, and what a page looks like while it rebuilds itself.
         let one_screen = height < 900.0 && attempt < 2;
-        // The last attempt takes what is there: some pages really are that much shorter.
-        let too_short = height * 2.0 < tallest && (attempt < 4 || !jpg.is_empty());
+        // After a while, take what is there: some pages really are that much shorter.
+        let too_short =
+            height * 2.0 < tallest && (Instant::now() < patience || !jpg.is_empty() && attempt < 4);
         if one_screen || too_short || (measure(tab)? - height).abs() > 50.0 {
             let slice = Instant::now() + Duration::from_millis(if too_short { 1000 } else { 300 });
             tab.pump(slice, stop, |_| false)?;
+            attempt += usize::from(!too_short || Instant::now() > patience);
             continue;
         }
+        attempt += 1;
         // Now and then Chrome never answers the request for a picture. That is rarer when it has
         // just drawn the page, and asking again helps.
-        let frames =
-            "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(1))))";
-        let _ = tab.call(
-            "Runtime.evaluate",
-            json!({"expression": frames, "awaitPromise": true}),
-            deadline.min(Instant::now() + Duration::from_secs(2)),
-            stop,
-        );
+        if undrawn < 3 {
+            drawn(tab, stop);
+        }
         // Chrome enlarges the window for the picture, and some sites rebuild themselves then.
         // With scripts paused they cannot.
         scripts(tab, false)?;
