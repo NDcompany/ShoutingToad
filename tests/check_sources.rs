@@ -89,6 +89,25 @@ fn looks_them_up_as_a_reader_would() {
 }
 
 #[test]
+fn a_sentence_between_two_links_can_belong_to_either() {
+    let links = |html: &str| -> Vec<Vec<String>> {
+        claims(html, None).into_iter().map(|c| c.links).collect()
+    };
+    let (a, b) = ("https://a.example/", "https://b.example/");
+    let first = format!(r#"Changes <a href="{a}">show soon</a>. "#);
+    let then = format!(r#"If you move, <a href="{b}">verify again</a>."#);
+    assert_eq!(
+        links(&format!("<p>{first}It can take 30 days. {then}</p>")),
+        [[b, a]]
+    );
+    // Two sentences on, the first link is too far away to be the source.
+    assert_eq!(
+        links(&format!("<p>{first}Wait. It can take 30 days. {then}</p>")),
+        [[b]]
+    );
+}
+
+#[test]
 fn deeply_nested_pages_do_not_overflow_the_stack() {
     let deep = |s: &str| format!("<body>{}{s}", "<div>".repeat(100_000));
     let c = claims(

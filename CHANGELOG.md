@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.1
+
+### Fixed
+
+- When a crawl read several large pages from one Google server, some arrived broken, and nothing said so: they showed "200 OK" with a wrong word count, no headings and no canonical. Google sends empty HTTP/2 frames between the others; the HTTP/2 library took more than 100 of them on one connection for an attack and closed it. Its new version does not. Other servers that send this way were affected too. To find such pages in an older crawl, look in `internal.csv` for rows with a **Content Encoding** and a **Word Count** above 0 where **Size** and **Transferred** are the same. Rows with 0 words are pages that were only checked for being there.
+- A page whose download breaks off is fetched once more. If that breaks off too, its status says "download broke off, page incomplete". Before, the broken page counted as whole, and a compressed one was not even unpacked.
+- `check-sources`: a sentence without a link that stands between two linked sentences is now looked up on both pages. Before, only the page after it was read, so a figure from the earlier page was "Not found".
+
 ## 1.5.0
 
 Descriptions for pictures that have none, AI labels in pictures, and a check of quotes and numbers against their source. 484 checks.

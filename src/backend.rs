@@ -41,6 +41,9 @@ pub use crate::archive::wayback::{
 };
 pub use crate::warc::WarcBackend;
 
+/// Ends the status text of a page whose download broke off twice.
+pub(crate) const INCOMPLETE: &str = " (download broke off, page incomplete)";
+
 pub(crate) const HTML_LIMIT: usize = 15 * 1024 * 1024;
 pub(crate) const ACCEPT_HTML: &str =
     "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
@@ -137,6 +140,25 @@ impl FetchBackend for LiveBackend {
     }
 
     fn fetch(&self, req: &FetchRequest) -> Result<FetchResponse, FetchError> {
+        let (first, whole) = self.fetch_once(req)?;
+        if whole {
+            return Ok(first);
+        }
+        // The connection broke off inside the body. Half a page looks like a page without an H1
+        // or a footer, so ask again, and say so when that breaks off as well.
+        let mut best = match self.fetch_once(req) {
+            Ok((again, true)) => return Ok(again),
+            Ok((again, false)) if again.body.len() > first.body.len() => again,
+            _ => first,
+        };
+        best.reason = format!("{}{INCOMPLETE}", best.reason);
+        Ok(best)
+    }
+}
+
+impl LiveBackend {
+    /// The answer, and whether its whole body arrived.
+    fn fetch_once(&self, req: &FetchRequest) -> Result<(FetchResponse, bool), FetchError> {
         let wait = self.hosts.reserve(&host_key(req.url), self.delay);
         if !wait.is_zero() {
             thread::sleep(wait);
@@ -208,7 +230,12 @@ impl FetchBackend for LiveBackend {
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
+        // Without a length, an old server ends the page by closing the connection, often not cleanly.
+        let has_end = resp.version() >= reqwest::Version::HTTP_2
+            || resp.headers().contains_key("content-length")
+            || resp.headers().contains_key("transfer-encoding");
         let mut raw = Vec::new();
+        let mut whole = true;
         if !req.head {
             // reqwest's blocking timeout is per read, so a server dripping a byte every few seconds
             // would hold this worker forever: enforce the timeout over the whole body, and stop.
@@ -232,15 +259,19 @@ impl FetchBackend for LiveBackend {
                     });
                 }
                 match body.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break,
+                    Err(_) => {
+                        whole = !has_end;
+                        break;
+                    }
                     Ok(n) => raw.extend_from_slice(&buf[..n]),
                 }
             }
         }
         let elapsed_ms = t0.elapsed().as_millis() as u64;
         let transfer = raw.len();
-        let body = decompress(&encoding, raw, req.limit);
-        Ok(FetchResponse {
+        let body = unpack(&encoding, raw, req.limit, !whole);
+        let r = FetchResponse {
             status: status.as_u16(),
             reason: status.canonical_reason().unwrap_or("").to_string(),
             headers,
@@ -249,7 +280,8 @@ impl FetchBackend for LiveBackend {
             body,
             transfer,
             encoding,
-        })
+        };
+        Ok((r, whole))
     }
 }
 
@@ -396,6 +428,12 @@ impl FetchBackend for SavedHtmlBackend {
 }
 
 pub(crate) fn decompress(encoding: &str, raw: Vec<u8>, limit: usize) -> Vec<u8> {
+    unpack(encoding, raw, limit, false)
+}
+
+/// `cut`: the download broke off, so keep what could be unpacked. Otherwise a failure means that
+/// the encoding is labelled wrong, and the bytes are the page.
+fn unpack(encoding: &str, raw: Vec<u8>, limit: usize, cut: bool) -> Vec<u8> {
     let mut out = Vec::new();
     let ok = match encoding {
         "gzip" | "x-gzip" => flate2::read::GzDecoder::new(&raw[..])
@@ -421,7 +459,7 @@ pub(crate) fn decompress(encoding: &str, raw: Vec<u8>, limit: usize) -> Vec<u8> 
             .is_ok(),
         _ => return raw,
     };
-    if ok {
+    if ok || cut {
         out
     } else {
         raw
@@ -531,6 +569,65 @@ mod tests {
         assert_eq!(resp.body, plain);
         assert_eq!(resp.transfer, compressed.len());
         assert_eq!(resp.encoding, "gzip");
+    }
+
+    #[test]
+    fn a_broken_download_is_fetched_again_and_never_passes_as_whole() {
+        let answer = |length: usize, body: &str| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            )
+        };
+        for (answers, body, status) in [
+            (
+                vec![answer(8, "half"), answer(8, "complete")],
+                "complete",
+                "OK".to_string(),
+            ),
+            (
+                vec![answer(8, "half"), answer(8, "ha")],
+                "half",
+                format!("OK{INCOMPLETE}"),
+            ),
+            (vec![answer(8, "complete")], "complete", "OK".to_string()),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let server = thread::spawn(move || {
+                for a in answers {
+                    let (mut s, _) = listener.accept().unwrap();
+                    let mut lines = BufReader::new(s.try_clone().unwrap()).lines();
+                    while lines.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
+                    s.write_all(a.as_bytes()).unwrap();
+                }
+            });
+            let backend = LiveBackend::new(
+                reqwest::blocking::Client::new(),
+                10,
+                Duration::ZERO,
+                Arc::new(AtomicBool::new(false)),
+            );
+            let r = backend.fetch(&FetchRequest::get(&url)).unwrap();
+            server.join().unwrap();
+            assert_eq!(String::from_utf8(r.body).unwrap(), body);
+            assert_eq!(r.reason, status);
+        }
+    }
+
+    #[test]
+    fn a_cut_compressed_page_keeps_its_readable_part() {
+        let page: String = (0..5000).map(|i| format!("<p>Toad {i}</p>")).collect();
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(page.as_bytes()).unwrap();
+        let gz = enc.finish().unwrap();
+        let half = gz[..gz.len() / 2].to_vec();
+        let got = unpack("gzip", half, HTML_LIMIT, true);
+        assert!(got.len() > 1000 && page.as_bytes().starts_with(&got));
+        // Whole, but not gzip at all: the label is wrong.
+        assert_eq!(
+            unpack("gzip", b"<p>Toad".to_vec(), HTML_LIMIT, false),
+            b"<p>Toad"
+        );
     }
 
     #[test]
