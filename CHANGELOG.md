@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `check-sources`: a sentence without a link that stands between two linked sentences is now looked up on both pages. Before, only the page after it was read, so a figure from the earlier page was "Not found".
+
 ## 1.5.0
 
 Descriptions for pictures that have none, AI labels in pictures, and a check of quotes and numbers against their source. 484 checks.

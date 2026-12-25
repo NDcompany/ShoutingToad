@@ -224,7 +224,8 @@ fn figures(s: &str) -> Vec<Figure> {
 }
 
 /// Every quote and number in a sentence that links to another site. When the linked sentence
-/// states nothing ("Source: the 2026 report."), the sentence before it is checked.
+/// states nothing ("Source: the 2026 report."), the sentence before it is checked, also on the
+/// links of the sentence before that one.
 pub fn claims(html: &str, base: Option<&Url>) -> Vec<Claim> {
     let doc = Html::parse_document(&crate::parse::cap_nesting(html));
     let mut out: Vec<Claim> = Vec::new();
@@ -240,7 +241,9 @@ pub fn claims(html: &str, base: Option<&Url>) -> Vec<Claim> {
             continue;
         }
         let parts = sentences(&text);
-        let mut before: Option<&str> = None;
+        // The sentence before, when it has no link, with the links of the one before that.
+        let mut before: Option<(&str, Vec<String>)> = None;
+        let mut last: Vec<String> = Vec::new();
         for r in parts {
             let s = &text[r.clone()];
             let mine: Vec<String> = links
@@ -251,24 +254,28 @@ pub fn claims(html: &str, base: Option<&Url>) -> Vec<Claim> {
             if !mine.is_empty() {
                 let mut found = stated(s);
                 let mut from = s;
+                let mut sources = mine.clone();
                 if found.is_empty() {
-                    if let Some(b) = before {
+                    if let Some((b, earlier)) = before.take() {
                         (found, from) = (stated(b), b);
+                        // Between two links, either can be its source.
+                        sources.extend(earlier.into_iter().filter(|u| !mine.contains(u)));
                     }
                 }
                 for what in found {
                     let c = Claim {
                         sentence: squeeze(from),
                         what,
-                        links: mine.clone(),
+                        links: sources.clone(),
                     };
                     if !out.contains(&c) {
                         out.push(c);
                     }
                 }
                 before = None; // it had its own source
+                last = mine;
             } else {
-                before = Some(s);
+                before = Some((s, std::mem::take(&mut last)));
             }
         }
     }
