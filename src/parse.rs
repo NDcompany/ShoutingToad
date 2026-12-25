@@ -192,7 +192,7 @@ const MAX_DEPTH: usize = 512;
 /// Remove start tags that would nest deeper than [`MAX_DEPTH`], keeping their content. Uses a
 /// rough open-element stack: void and self-closing tags, and tags the parser closes implicitly
 /// (p, li, td, a…), are not tracked; an end tag pops back to its matching start tag.
-fn cap_nesting(raw: &str) -> Cow<'_, str> {
+pub(crate) fn cap_nesting(raw: &str) -> Cow<'_, str> {
     const UNTRACKED: &[&str] = &[
         "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
         "source", "track", "wbr", "keygen", "basefont", "bgsound", "frame", "image", "html",

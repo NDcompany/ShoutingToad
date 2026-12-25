@@ -1,10 +1,13 @@
 # Changelog
 
-## Unreleased
+## 1.5.0
+
+Descriptions for pictures that have none, AI labels in pictures, and a check of quotes and numbers against their source. 484 checks.
 
 ### Added
 
 - Suggested descriptions for pictures that have none: `shouting-toad alt-text <crawl>`, or **Tools → Picture description writer** in the app. A vision model on your own computer (Ollama, LM Studio) does it for free; OpenAI, Anthropic and Gemini work with your own key. It picks pictures without an alt attribute, or with a generic word or a file name as text, and leaves `alt=""` alone. Nothing is sent until you choose a service, and nothing on the site is changed.
+- `shouting-toad check-sources <URL or HTML file>` looks up the quotes and numbers of a text on the pages it links to, and writes a CSV: found, rounded (with the exact figure), not found, or why a page could not be read. It uses no AI. "Not found" means a person should look: the figure can be in a picture, a PDF or a part of the page that needs JavaScript.
 - `--ai-labels` reads whether a picture says it was made or edited with AI: the IPTC source type in its XMP data and in C2PA content credentials. `images.csv` gets an **AI Label** column, the Images tab in the app shows it, and the summary counts them. It is off by default because it downloads every picture (on our own site a crawl took 32 seconds instead of 10). It shows what the file claims: a picture without a label can still be AI-made, and the signature in the credentials is not verified.
 
 ## 1.4.1

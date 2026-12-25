@@ -31,6 +31,7 @@ pub mod robots;
 pub mod rules;
 pub mod sample;
 pub mod schema;
+pub mod sources;
 pub mod tls;
 pub mod warc;
 pub mod wcag;
