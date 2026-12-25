@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.5.0
+
+Descriptions for pictures that have none, AI labels in pictures, and a check of quotes and numbers against their source. 484 checks.
 
 ### Added
 
