@@ -1,0 +1,50 @@
+name: Something doesn't work
+description: Report a bug
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Please don't post passwords, API keys or a client's address. A small HTML sample is often enough.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we make it happen again?
+      placeholder: |
+        1. Crawl ...
+        2. Open ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: ShoutingToad version
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System, for example Windows 11, Ubuntu 24.04 or macOS 15
+    validations:
+      required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where does it happen?
+      options:
+        - "Desktop app"
+        - "Command line"
+        - "A check that got it wrong"
+        - "Pages loaded in a browser"
+        - "Reports and exports"
+        - "Installing or updating"
+        - "Somewhere else"
+  - type: textarea
+    id: extra
+    attributes:
+      label: Screenshots or anything else
