@@ -39,6 +39,7 @@
 - **Reports and exports.** A self-contained HTML audit report you can print to PDF, plus CSV exports of every URL, issue, inlink, outlink, image and redirect chain.
 - **Save and reopen crawls** as `.shoutingtoad` files.
 - **Crawl comparison.** Compare any two crawls: new, fixed and persisting findings per check, added and removed URLs, and changed status, indexability, titles, descriptions, H1s, canonicals, meta robots and word counts, with the health score change.
+- **AI labels in pictures.** `--ai-labels` reads each picture file and shows which ones say they were made or edited with AI (IPTC source type and C2PA content credentials). Handy before a product feed goes out, or to see whether your CMS removed the label.
 - **Archived pages.** Lists, downloads and audits Wayback Machine captures, and audits WARC files and Common Crawl records, with the same checks as a live crawl.
 - **Built for long runs.** Waits out rate limits per host, retries at the end, resumes after a stop, and can write one JSON object per URL while it runs.
 - **Site data.** Technology detection, parsed JSON-LD, every host's robots.txt and TLS certificate, DNS records and published business contacts, as CSV.

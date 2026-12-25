@@ -2107,8 +2107,8 @@ impl App {
                 }
                 Insp::Images => {
                     if let Some(h) = h {
-                        egui::Grid::new("imgs").striped(true).num_columns(4).spacing([16.0, 3.0]).show(ui, |ui| {
-                            for t in ["Image", "Alt text", "Size", "Dimensions set"] {
+                        egui::Grid::new("imgs").striped(true).num_columns(5).spacing([16.0, 3.0]).show(ui, |ui| {
+                            for t in ["Image", "Alt text", "Size", "Dimensions set", "AI label"] {
                                 ui.label(RichText::new(t).strong());
                             }
                             ui.end_row();
@@ -2122,6 +2122,7 @@ impl App {
                                 let t = self.url_index.get(&img.url).map(|&x| &self.crawl.pages[x]);
                                 ui.label(t.map(|t| fmt_bytes(t.size)).unwrap_or_default());
                                 ui.label(if img.has_width && img.has_height { "yes" } else { "no" });
+                                ui.label(t.and_then(|t| t.ai_label.as_deref()).unwrap_or("not read"));
                                 ui.end_row();
                             }
                         });
@@ -2284,6 +2285,9 @@ impl App {
             ui.checkbox(&mut c.crawl_sitemaps, "Crawl URLs found in XML sitemaps (finds orphan pages)");
             ui.checkbox(&mut c.check_external, "Check external links");
             ui.checkbox(&mut c.check_resources, "Check images, CSS and JavaScript");
+            ui.add_enabled_ui(c.check_resources, |ui| {
+                ui.checkbox(&mut c.ai_labels, "Read AI labels in pictures (downloads every picture)");
+            });
             ui.checkbox(&mut c.crawl_subdomains, "Treat subdomains as internal");
             ui.checkbox(&mut c.follow_nofollow, "Follow nofollow links");
             ui.checkbox(&mut c.ai_bots, "Test AI crawler access after the crawl (up to about 90 extra requests)");

@@ -512,6 +512,7 @@ pub fn images_csv_to<W: io::Write>(w: W, crawl: &Crawl) -> io::Result<W> {
             "Image Status",
             "Image Size (Bytes)",
             "Content Type",
+            "AI Label",
         ],
     )?;
     for p in &crawl.pages {
@@ -532,6 +533,7 @@ pub fn images_csv_to<W: io::Write>(w: W, crawl: &Crawl) -> io::Result<W> {
                 &t.map(|t| t.status.to_string()).unwrap_or_default(),
                 &t.map(|t| t.size.to_string()).unwrap_or_default(),
                 &t.map(|t| t.content_type.as_str()).unwrap_or_default(),
+                &t.and_then(|t| t.ai_label.as_deref()).unwrap_or_default(),
             ])?;
         }
     }

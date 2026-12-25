@@ -1,6 +1,7 @@
 //! ShoutingToad SEO Spider: crawler, audit engine, reports and desktop app.
 pub mod ai;
 pub mod ai_search;
+pub mod ailabel;
 pub mod app;
 pub mod archive;
 pub mod audit;

@@ -317,6 +317,9 @@ pub struct Page {
     /// Extracted role emails, social profiles, and company IDs (only when `--contacts` is on).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contacts: Vec<crate::contacts::ContactHit>,
+    /// What a picture file says about AI, see [`crate::ailabel`] (only with `--ai-labels`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_label: Option<String>,
     /// After JavaScript rendering (only when rendering was on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rendered: Option<Box<crate::render::Rendered>>,

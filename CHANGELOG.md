@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `--ai-labels` reads whether a picture says it was made or edited with AI: the IPTC source type in its XMP data and in C2PA content credentials. `images.csv` gets an **AI Label** column, the Images tab in the app shows it, and the summary counts them. It is off by default because it downloads every picture (on our own site a crawl took 32 seconds instead of 10). It shows what the file claims: a picture without a label can still be AI-made, and the signature in the credentials is not verified.
+
 ## 1.4.1
 
 ### Fixed
