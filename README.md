@@ -26,7 +26,7 @@
 ## Features
 
 - **Fast, polite crawler.** Multi-threaded, with a configurable request delay. Respects robots.txt by default (one checkbox, or `--ignore-robots`, turns that off for sites you own), reads XML, RSS, Atom and text sitemaps, handles gzip and Brotli, and follows redirects, canonicals, hreflang and pagination links.
-- **484 checks across 30 categories.** Each finding comes with its type (Issue, Warning or Opportunity), a priority, what it means and how to fix it.
+- **484 checks across 30 categories.** 381 of them look for problems, the "over 300 SEO issues" above; the other 103 point out opportunities. Each finding comes with its type (Issue, Warning or Opportunity), a priority, what it means and how to fix it.
 - **AI search readiness.** Checks what AI crawlers can really fetch, not just what robots.txt says: the start page and the most-linked pages are requested with the published user agents of 18 AI crawlers (search, user-triggered and training bots from OpenAI, Anthropic, Perplexity, Google, Apple, Meta, Common Crawl and others) and compared with a normal request, so firewall and CDN blocks, bot challenges, thinner content and bot-specific noindex show up. It also flags content AI crawlers cannot see without JavaScript and scores how quotable each section of a page is.
 - **Site-wide analysis.** Finds duplicate and near-duplicate content, orphan pages, redirect chains and loops, broken internal and external links, hreflang return links, canonical chains, crawl depth and sitemap problems.
 - **Health score and overview dashboard.** See what matters first, then click any issue to list every affected URL.
@@ -170,11 +170,12 @@ when = { selector = 'a[href*="shop.example.com"]' }
 ```
 
 ```text
-shouting-toad crawl https://example.com --rules rules/wordpress.toml
+shouting-toad crawl https://example.com --rules wordpress
+shouting-toad crawl https://example.com --rules my-pack.toml
 shouting-toad rules validate my-pack.toml
 ```
 
-In the app: **Configuration → Rule packs…**. Starter packs for Shopify, WordPress, Local SEO and E-commerce are in [`rules/`](rules). The [rule pack guide](docs/rule-packs.md) covers the full format, testing and sharing; publish your own pack with the GitHub topic `shoutingtoad-rules`.
+In the app: **Configuration → Rule packs…**. Four starter packs are built in: `shopify`, `wordpress`, `local-seo` and `ecommerce`. To change one, start from its file in [`rules/`](rules). The [rule pack guide](docs/rule-packs.md) covers the full format, testing and sharing; publish your own pack with the GitHub topic `shoutingtoad-rules`.
 
 ## What it checks
 

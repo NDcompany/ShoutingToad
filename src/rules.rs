@@ -592,8 +592,30 @@ fn version_tuple(s: &str) -> Option<(u64, u64, u64)> {
     it.next().is_none().then_some(v)
 }
 
-/// Load and validate one pack file.
+/// The starter packs, built into the program: a bare name such as `shopify` works wherever a
+/// pack path does. The name wins over a file or folder called the same in the current folder
+/// (many projects have a `wordpress` folder); write `./wordpress` for that one.
+pub const STARTER_PACKS: [(&str, &str); 4] = [
+    ("shopify", include_str!("../rules/shopify.toml")),
+    ("wordpress", include_str!("../rules/wordpress.toml")),
+    ("local-seo", include_str!("../rules/local-seo.toml")),
+    ("ecommerce", include_str!("../rules/ecommerce.toml")),
+];
+
+fn starter_pack(path: &Path) -> Option<&'static str> {
+    // Compare the text: as a `Path`, "wordpress/" would equal "wordpress".
+    let name = path.to_str()?;
+    STARTER_PACKS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, src)| *src)
+}
+
+/// Load and validate one pack file, or a starter pack by its name.
 pub fn load_file(path: &Path) -> Result<Pack, Vec<Problem>> {
+    if let Some(src) = starter_pack(path) {
+        return parse_pack(src, path);
+    }
     let src = std::fs::read_to_string(path).map_err(|e| {
         vec![Problem {
             file: path.into(),
@@ -964,9 +986,9 @@ fn cond(v: &toml::Value, probe: &mut dyn FnMut(Probe) -> usize) -> Result<Cond, 
     })
 }
 
-/// The pack files `path` stands for: itself, or the `*.toml` files of a folder (sorted).
+/// The pack files `path` stands for: itself (also a starter pack's name), or the `*.toml` files of a folder (sorted).
 pub fn pack_files(path: &Path) -> Result<Vec<PathBuf>, Problem> {
-    if !path.is_dir() {
+    if starter_pack(path).is_some() || !path.is_dir() {
         return Ok(vec![path.into()]);
     }
     let rd = std::fs::read_dir(path).map_err(|e| Problem {
@@ -1364,6 +1386,24 @@ mod tests {
         assert_eq!(version_tuple("v1.2.3"), Some((1, 2, 3)));
         assert_eq!(version_tuple("1.x"), None);
         assert_eq!(version_tuple("1.2.3.4"), None);
+    }
+
+    #[test]
+    fn starter_packs_load_by_name() {
+        let names: Vec<PathBuf> = STARTER_PACKS.iter().map(|(n, _)| n.into()).collect();
+        let (packs, problems) = load_paths(&names);
+        assert!(problems.is_empty(), "{problems:#?}");
+        // The pack id is the name, and every pack file in rules/ is built in.
+        let mut ids: Vec<&str> = packs.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, STARTER_PACKS.map(|(n, _)| n));
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("rules");
+        let (files, _) = load_paths(&[dir]);
+        ids.sort_unstable();
+        assert_eq!(ids, files.iter().map(|p| &p.id[..]).collect::<Vec<_>>());
+        // A path is never taken for a name.
+        assert!(starter_pack(Path::new("./shopify")).is_none());
+        assert!(starter_pack(Path::new("shopify/")).is_none());
+        assert!(load_file(Path::new("no-such-pack")).is_err());
     }
 
     #[test]
