@@ -56,7 +56,7 @@ const USAGE_SCAN: &str =
 const USAGE_CHECKS: &str = "    shouting-toad checks                  Print every check as CSV";
 const USAGE_RULES: &str =
     "    shouting-toad rules validate <PATH>…  Check rule pack files (or folders of them)
-    shouting-toad rules list <PATH>…      List the rules in rule packs";
+    shouting-toad rules list <PATH|NAME>… List the rules in rule packs";
 const USAGE_WAYBACK: &str = "    shouting-toad wayback list <URL> [OPTIONS]
                                           List Wayback Machine captures for a URL or site
     shouting-toad wayback download <URL> [OPTIONS]
@@ -122,8 +122,9 @@ const OPT_CRAWL_TAIL: &str =
                             priority or higher that are new since the baseline
     --summary-md <FILE>     Write a Markdown summary (PR comment, $GITHUB_STEP_SUMMARY)
     --badge <FILE>          Write an SEO health score badge (SVG)
-    --rules <PATH>          Add the checks in a rule pack file, or in every .toml pack
-                            in a folder (repeatable; see docs/rule-packs.md)
+    --rules <PATH|NAME>     Add the checks in a rule pack file, or in every .toml pack
+                            in a folder (repeatable; see docs/rule-packs.md). Built in:
+                            shopify, wordpress, local-seo and ecommerce
     --fingerprints <FILE>  Extra technology fingerprints (TOML, see rules/fingerprints.toml); an entry with a built-in id replaces it
     --no-tech  Skip technology detection
     --contacts              Extract published role email addresses, social profiles and company IDs (writes contacts.csv)
@@ -1462,7 +1463,7 @@ fn rules_cmd(args: &[String]) -> i32 {
         _ => {
             eprintln!(
                 "usage: shouting-toad rules validate <PATH>…
-       shouting-toad rules list <PATH>…"
+       shouting-toad rules list <PATH|NAME>…"
             );
             return 1;
         }

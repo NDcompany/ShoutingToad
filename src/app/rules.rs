@@ -91,11 +91,26 @@ impl App {
                 ui.label("Rule packs add extra checks, written as simple TOML files. Their findings appear with the built-in checks in every view, report and export.");
                 ui.horizontal(|ui| {
                     ui.hyperlink_to("How to write a rule pack", DOCS);
-                    ui.label(RichText::new("· starter packs are in the rules/ folder").weak());
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Add a starter pack:");
+                    for (id, _) in engine::STARTER_PACKS {
+                        let name = match id {
+                            "shopify" => "Shopify",
+                            "wordpress" => "WordPress",
+                            "local-seo" => "Local SEO",
+                            _ => "E-commerce",
+                        };
+                        let added = self.settings.rule_packs.iter().any(|e| e.path == id);
+                        if ui.add_enabled(!added, egui::Button::new(name)).clicked() {
+                            self.settings.rule_packs.push(PackEntry { path: id.into(), enabled: true });
+                            changed = true;
+                        }
+                    }
                 });
                 ui.add_space(6.0);
                 if self.settings.rule_packs.is_empty() {
-                    ui.label(RichText::new("No rule packs yet. Add a pack file or a folder of packs.").weak());
+                    ui.label(RichText::new("No rule packs yet. Add a starter pack, a pack file or a folder of packs.").weak());
                 }
                 let installed = &self.rule_packs;
                 egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {

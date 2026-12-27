@@ -684,11 +684,9 @@ pub fn markdown_summary(
 pub fn badge_svg(score: u32) -> String {
     let (label, value) = ("SEO", format!("{score}/100"));
     let color = match score {
-        90.. => "#4c1",
-        80..=89 => "#97ca00",
-        70..=79 => "#a4a61d",
-        60..=69 => "#dfb317",
-        50..=59 => "#fe7d37",
+        // Same limits as the app and the HTML report.
+        85.. => "#4c1",
+        60..=84 => "#dfb317",
         _ => "#e05d44",
     };
     // Verdana 11px is close to the Arial metrics the title checks use.
@@ -995,7 +993,8 @@ mod tests {
         let s = badge_svg(94);
         assert!(s.starts_with("<svg") && s.trim_end().ends_with("</svg>"));
         assert!(s.contains("<title>SEO health score: 94/100") && s.contains("#4c1"));
-        assert!(badge_svg(42).contains("#e05d44"));
+        assert!(badge_svg(85).contains("#4c1") && badge_svg(84).contains("#dfb317"));
+        assert!(badge_svg(60).contains("#dfb317") && badge_svg(59).contains("#e05d44"));
         assert!(roxmltree::Document::parse(&s).is_ok());
     }
 

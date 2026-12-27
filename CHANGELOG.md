@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.5.2
+
+### Fixed
+
+- The four starter rule packs (Shopify, WordPress, Local SEO and E-commerce) were in no download, although the guide said so. They are now part of the program. In the app, **Configuration → Rule packs…** has a button for each. On the command line, use the name: `--rules wordpress`, or `rules list wordpress`. A name wins over a file or folder called the same in the current folder; write `./wordpress` for yours.
+- The badge (`--badge`) now uses the colours of the app and the report: green from 85, amber from 60, red below. Before, it had six colours with other limits, so the same score could be green on the badge and amber in the report.
+
 ## 1.5.1
 
 ### Fixed

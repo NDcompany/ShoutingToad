@@ -6,8 +6,9 @@ standards, without writing Rust. A rule's findings show up exactly like the buil
 in the Issues panel, the URL inspector, the HTML report, `issues.csv`, the CLI summary, the
 health score, `--fail-on` and `--fail-on-check`.
 
-Starter packs are in the [`rules/`](../rules) folder: `shopify.toml`, `wordpress.toml`,
-`local-seo.toml` and `ecommerce.toml`.
+Four starter packs are built into the program (since 1.5.2): `shopify`, `wordpress`,
+`local-seo` and `ecommerce`. Use the name where you would give a file. Their source is in the
+[`rules/`](../rules) folder, as examples and to make your own version.
 
 - [Using packs](#using-packs)
 - [Write your first rule in 5 minutes](#write-your-first-rule-in-5-minutes)
@@ -18,22 +19,25 @@ Starter packs are in the [`rules/`](../rules) folder: `shopify.toml`, `wordpress
 
 ## Using packs
 
-**Command line.** Add `--rules` to `crawl` or `list`, once per file or folder (a folder loads
-every `*.toml` file in it):
+**Command line.** Add `--rules` to `crawl` or `list`, once per starter pack, file or folder (a
+folder loads every `*.toml` file in it):
 
 ```text
-shouting-toad crawl https://example.com --rules rules/wordpress.toml
-shouting-toad crawl https://example.com --rules rules/ --rules ~/agency-rules.toml
-shouting-toad crawl https://staging.example.com --rules rules/ --fail-on-check wordpress/default-tagline
-shouting-toad rules list rules/            # every rule with its id
+shouting-toad crawl https://example.com --rules wordpress
+shouting-toad crawl https://example.com --rules shopify --rules ~/agency-rules.toml
+shouting-toad crawl https://staging.example.com --rules wordpress --fail-on-check wordpress/default-tagline
+shouting-toad rules list wordpress         # every rule with its id
 shouting-toad rules validate my-pack.toml  # check a pack without crawling
 ```
+
+A starter pack's name wins over a file or folder with the same name in the current folder;
+write `./wordpress` for yours.
 
 An invalid pack stops the crawl with the list of problems (exit code 1), so a broken pack
 never silently passes a CI gate.
 
-**Desktop app.** Open **Configuration → Rule packs…**, then **Add pack file…** or
-**Add folder…**. Each pack shows its rule count or its errors, and has a checkbox to switch
+**Desktop app.** Open **Configuration → Rule packs…**, then click a starter pack,
+**Add pack file…** or **Add folder…**. Each pack shows its rule count or its errors, and has a checkbox to switch
 it on or off. The list of paths is saved with your settings. Packs apply to the next crawl;
 the current results are re-audited straight away (rules that use `selector` or `html` tests
 need a new crawl, see [how rules run](#how-rules-run)).
